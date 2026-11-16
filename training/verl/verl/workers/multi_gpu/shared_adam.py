@@ -26,6 +26,42 @@ import torch.distributed as dist
 from .cpu_state_store import CPUStateStore, distributed_tensor
 
 
+@torch.no_grad()
+def chunked_fp64_grad_norm(parameters, chunk_elements=1024 * 1024, *, include_fp32=True):
+    """Read CPU gradients without changing them; at most 8 MiB FP64 scratch by default.
+
+    Cast before squaring, accumulate each parameter and the global squared sum
+    in FP64. FP32 inputs cannot overflow/underflow FP64 when squared.
+    """
+    if type(chunk_elements) is not int or chunk_elements <= 0:
+        raise ValueError("norm chunk_elements must be a positive integer")
+    total_squared = torch.zeros((), dtype=torch.float64, device="cpu")
+    details = []
+    for index, parameter in enumerate(parameters):
+        grad = parameter.grad
+        if grad is None:
+            details.append(dict(parameter_index=index, present=False, shape=list(parameter.shape)))
+            continue
+        if grad.device.type != "cpu" or grad.dtype != torch.float32:
+            raise ValueError("FP64 norm audit requires CPU FP32 master gradients")
+        flat = grad.detach().view(-1)
+        squared = torch.zeros((), dtype=torch.float64, device="cpu")
+        for offset in range(0, flat.numel(), chunk_elements):
+            scratch = flat[offset:offset + chunk_elements].to(torch.float64)
+            squared.add_(scratch.square_().sum())
+            del scratch
+        total_squared.add_(squared)
+        reference = squared.sqrt().item()
+        item = dict(parameter_index=index, present=True, shape=list(grad.shape),
+                    numel=grad.numel(), fp64_norm=reference)
+        if include_fp32:
+            fp32 = torch.linalg.vector_norm(grad, 2).item()
+            item.update(fp32_norm=fp32,
+                        relative_error=abs(fp32 - reference) / reference if reference else abs(fp32))
+        details.append(item)
+    return total_squared.sqrt(), details
+
+
 class SharedCPUAdamW(torch.optim.Optimizer):
     _persistent_shared_cpu_state = True
     gradient_sync = "cpu_reduce"
@@ -34,6 +70,11 @@ class SharedCPUAdamW(torch.optim.Optimizer):
         if type(chunk_bytes) is not int or chunk_bytes <= 0 or chunk_bytes % 4:
             raise ValueError("CPU reduce chunk_bytes must be a positive multiple of four")
         self.reduce_mode = reduce_mode or os.environ.get("OPENMOPD_CPU_REDUCE_MODE", "async")
+        self.norm_audit = os.environ.get("OPENMOPD_GRAD_NORM_AUDIT", "0") == "1"
+        self.norm_mode = os.environ.get("OPENMOPD_GRAD_NORM_MODE", "fp64")
+        if self.norm_mode not in ("fp32", "fp64"):
+            raise ValueError("CPU gradient norm mode must be fp32 or fp64")
+        self.last_grad_norm_audit = None
         if self.reduce_mode not in ("serial", "double_buffer", "async"):
             raise ValueError("CPU reduce mode must be serial, double_buffer, or async")
         if optimizer.state:
@@ -112,6 +153,7 @@ class SharedCPUAdamW(torch.optim.Optimizer):
             print(f"CPU_REDUCE_WORKSPACE chunk_bytes_per_rank={chunk_bytes} "
                   f"workspace_bytes={sum(w.numel() * 4 for w in self.workspaces)} "
                   f"mode={self.reduce_mode} pinned_bytes_per_rank={sum(w.numel() * 4 for w in self.staging)} "
+                  f"norm_mode={self.norm_mode} "
                   f"reduced_gradient_bytes={sum(p.numel() for p, _, _ in self.pairs) * 4} "
                   f"chunks={len(self.chunks)}", flush=True)
         self.grad_norm = distributed_tensor(self.store, "gradient", "norm", (), torch.float32,
@@ -155,7 +197,46 @@ class SharedCPUAdamW(torch.optim.Optimizer):
         if rank == self.owner_rank:
             for (_, master, _), (present, reduced) in zip(self.pairs, self.grad_buffers, strict=True):
                 master.grad = reduced if present.any() else None
-            norm = torch.nn.utils.clip_grad_norm_([master for _, master, _ in self.pairs], max_norm)
+            masters = [master for _, master, _ in self.pairs]
+            if self.norm_audit or self.norm_mode == "fp64":
+                audit_started = time.perf_counter()
+                reference, details = chunked_fp64_grad_norm(masters, include_fp32=self.norm_audit)
+                audit_seconds = time.perf_counter() - audit_started
+            if self.norm_mode == "fp32":
+                # Explicit legacy mode for same-gradient diagnostics/regression.
+                norm = torch.nn.utils.clip_grad_norm_(masters, max_norm)
+                fp32_norm = norm
+            else:
+                if self.norm_audit:
+                    fp32_norm = torch.nn.utils.get_total_norm([m.grad for m in masters if m.grad is not None])
+                norm = reference
+                if torch.isfinite(norm):
+                    # Pass FP64 all the way to coefficient calculation; no
+                    # full-size FP64 gradient or optimizer replica is created.
+                    torch.nn.utils.clip_grads_with_norm_(masters, max_norm, norm)
+            if self.norm_audit:
+                actual, expected = fp32_norm.item(), reference.item()
+                self.last_grad_norm_audit = dict(
+                    published_version_before_update=self.publisher.version,
+                    fp32_norm=actual, fp64_norm=expected,
+                    relative_error=abs(actual - expected) / expected if expected else abs(actual),
+                    relative_underestimate=(expected - actual) / expected if expected else 0.0,
+                    grad_clip=float(max_norm),
+                    fp32_clip_coefficient=(max_norm / (fp32_norm + 1e-6)).clamp(max=1).item(),
+                    fp64_clip_coefficient=(max_norm / (reference + 1e-6)).clamp(max=1).item(),
+                    applied_norm=self.norm_mode, audit_seconds=audit_seconds, parameters=details,
+                )
+                if self.norm_mode == "fp64" and torch.isfinite(norm):
+                    post_started = time.perf_counter()
+                    post, _ = chunked_fp64_grad_norm(masters, include_fp32=False)
+                    target = norm * (max_norm / (norm + 1e-6)).clamp(max=1)
+                    self.last_grad_norm_audit.update(
+                        post_clip_fp64_norm=post.item(), expected_post_clip_norm=target.item(),
+                        post_clip_relative_error=((post - target).abs() / target.clamp(min=1e-300)).item(),
+                        post_clip_audit_seconds=time.perf_counter() - post_started,
+                    )
+            # Keep the existing FP32 reporting/finite-check interface. The
+            # actual clipping coefficient above was computed using FP64 norm.
             self.grad_norm.copy_(norm)
         dist.barrier()
         self._prepared = True

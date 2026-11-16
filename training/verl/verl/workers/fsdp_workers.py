@@ -1352,6 +1352,34 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 metrics["multi_gpu/optimizer_step_min"] = min(steps)
                 metrics["multi_gpu/optimizer_step_max"] = max(steps)
                 metrics["multi_gpu/published_version"] = self.actor_optimizer.publisher.version
+                reduce_metrics = getattr(self.actor_optimizer, "last_reduce_metrics", {})
+                metrics.update({f"cpu_reduce/{key}": value for key, value in reduce_metrics.items()})
+                pipeline = getattr(self, "_scoring_layer_pipeline", None)
+                profile_dir = os.environ.get("OPENMOPD_UPDATE_PROFILE_DIR")
+                if profile_dir:
+                    import json
+                    from pathlib import Path
+
+                    folder = Path(profile_dir)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    record = dict(rank=self.rank, version=self.actor_optimizer.publisher.version,
+                                  reduce_mode=self.actor_optimizer.reduce_mode,
+                                  update_policy_s=timer.last, reduce=reduce_metrics)
+                    audit = getattr(self.actor_optimizer, "last_grad_norm_audit", None)
+                    if audit is not None:
+                        names = {id(param): name for name, param in self.actor_module_fsdp.named_parameters()}
+                        for item in audit["parameters"]:
+                            source = self.actor_optimizer.pairs[item["parameter_index"]][0]
+                            item["name"] = names.get(id(source), str(item["parameter_index"]))
+                        record["grad_norm_audit"] = audit
+                    if pipeline is not None:
+                        record["teacher_slots"] = dict(
+                            sequential=pipeline.sequential, bytes=pipeline.bytes,
+                            copy_counts=list(pipeline.copy_counts),
+                            pointers={name: slot.tensor.data_ptr() for name, slot in pipeline.slots.items()},
+                        )
+                    with (folder / f"rank_{self.rank}.jsonl").open("a") as profile:
+                        profile.write(json.dumps(record) + "\n")
             if self._uses_cpu_adam():
                 metrics.update(self.actor_optimizer.last_metrics)
                 metrics["pipeline/policy_lag"] = (

@@ -202,3 +202,56 @@ peaks after model initialization (eight tokens per rank); these are teacher-only
 measurements, not full 4096-token training peaks. A persistent slot pool need not
 reduce peak allocated memory against an original path that already offloads and
 releases every teacher after forward; allocator-reserved memory may change separately.
+
+### Merged production acceptance and serial replay
+
+`experiments/run_merged_continuous.py --output /mnt/sda1/zst/RONDO/experiments/<run>/continuous`
+runs three async steps, restores checkpoint 3 in a new process for steps 4 and 5,
+then replays those same two steps with serial CPU reduce from the same checkpoint.
+The serial replay saves into a separate checkpoint directory. Every launch waits
+for four idle GPUs. Configuration remains response=4096, global batch=4, TP=1,
+KV=2048 MiB, entropy chunk=256, shared Student/vLLM parameters and sequential Teacher slots.
+
+For the complete report, first run the closed-loop and production Teacher tests
+into `<run>/closed_loop` and `<run>/teacher_models`, then run
+`experiments/summarize_merged_continuous.py <run>`.
+`OPENMOPD_UPDATE_PROFILE_DIR` enables per-rank JSONL records from real actor updates:
+reduce stages, policy version, Teacher copy counts and slot addresses. These are
+observations only; backward and the reduction algorithm are unchanged.
+Compare the wall-clock `transport_reduce_s` for net benefit. Serial D2H uses
+blocking-call wall time, async D2H uses CUDA events, and overlapping stage times
+must not be added. Two replay steps are a short acceptance comparison, not a
+statistically robust throughput benchmark.
+
+For a nonconstant full-size reduction diagnostic, add `--patterned-gradients --rounds 1`
+to `experiments/run_cpu_reduce_async.py --benchmark-only --output <run>/patterned_reduce`.
+The exact BF16 pattern varies by rank and position across all workspace boundaries;
+the owner verifies every reduced FP32 element against its analytic mean.
+The artificial single-parameter layout also records FP32 norm versus an FP64 analytic
+reference. A correct reduced vector does not imply an accurate FP32 norm on this
+extreme layout; inspect this diagnostic separately from production parameter groups.
+The merged summary distinguishes functional/checkpoint checks from cross-process
+bitwise replay and this additional norm-precision diagnostic.
+
+### FP64 gradient norm and pre-clipping audit
+
+SharedCPUAdamW now computes the L2 norm in bounded FP64 chunks before clipping.
+Each FP32 gradient is converted before squaring; squared sums and the clipping
+coefficient stay FP64. Only an 8 MiB temporary buffer is needed. The existing
+shared FP32 scalar remains the reporting/finite-check interface; it is not used
+to compute the new clipping coefficient. Nonfinite norms still skip AdamW and publication.
+This changes only the multi-GPU shared optimizer, not the single-GPU CPUAdamPipeline.
+
+Set `OPENMOPD_GRAD_NORM_AUDIT=1` and `OPENMOPD_UPDATE_PROFILE_DIR=<path>` to record
+owner-side per-parameter FP32/FP64 norms before clipping. The audit also records
+both clipping coefficients and, in FP64 mode, an independent post-clipping norm.
+`OPENMOPD_GRAD_NORM_MODE=fp32` retains the legacy calculation for explicit comparison;
+the default is `fp64`. Forward these variables through the Ray runtime environment.
+`run_phase4_continuous.py --grad-norm-audit --grad-norm-mode fp64` does this explicitly.
+
+Run `test_grad_norm_audit.py` for CPU reference/AdamW tests; `RUN_LARGE_NORM=1`
+adds a billion-element norm check without allocating a full input copy.
+`experiments/run_fp64_norm_acceptance.py --output <run>` runs the four-rank
+transport/optimizer/resume tests, the patterned full-size regression, the MOPD
+closed loop, and three formal-model steps with pre/post-clipping diagnostics.
+All GPU launches retain the stable-idle gate.

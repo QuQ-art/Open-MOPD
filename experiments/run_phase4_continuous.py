@@ -17,11 +17,16 @@ parser.add_argument('--output')
 parser.add_argument('--label', default='train4096')
 parser.add_argument('--phase', choices=['train', 'resume'], default='train')
 parser.add_argument('--checkpoint-label', default='train4096')
+parser.add_argument('--resume-from')
 parser.add_argument('--kv-mib', type=int, default=4096)
 parser.add_argument('--remove-padding', action='store_true')
 parser.add_argument('--entropy-chunk-size', type=int, default=0)
 parser.add_argument('--gpu-memory-utilization', type=float, default=0.5)
 parser.add_argument('--share-weights', action='store_true')
+parser.add_argument('--teacher-slots', action='store_true')
+parser.add_argument('--reduce-mode', choices=['serial', 'double_buffer', 'async'])
+parser.add_argument('--grad-norm-audit', action='store_true')
+parser.add_argument('--grad-norm-mode', choices=['fp32', 'fp64'])
 args = parser.parse_args()
 repo = Path(__file__).resolve().parents[1]
 root = Path(args.output) if args.output else Path('/mnt/sda1/zst/RONDO/experiments') / (
@@ -57,8 +62,19 @@ overrides = ['+ray_kwargs.ray_init._temp_dir=' + str(ray_link),
     'hydra.run.dir=' + str(root / f'logs/hydra_{label}')]
 if args.share_weights:
     env['SHARE_STUDENT_WEIGHTS'] = 'true'
+if args.teacher_slots:
+    env['TEACHER_LAYER_PIPELINE'] = 'true'
+if args.reduce_mode:
+    env['OPENMOPD_CPU_REDUCE_MODE'] = args.reduce_mode
+    overrides += ['+ray_kwargs.ray_init.runtime_env.env_vars.OPENMOPD_CPU_REDUCE_MODE=' + args.reduce_mode]
+if args.grad_norm_audit:
+    overrides += ["+ray_kwargs.ray_init.runtime_env.env_vars.OPENMOPD_GRAD_NORM_AUDIT='1'"]
+if args.grad_norm_mode:
+    overrides += ['+ray_kwargs.ray_init.runtime_env.env_vars.OPENMOPD_GRAD_NORM_MODE=' + args.grad_norm_mode]
+overrides += ['+ray_kwargs.ray_init.runtime_env.env_vars.OPENMOPD_UPDATE_PROFILE_DIR=' +
+              str(root / 'profiles' / label)]
 if args.phase == 'resume':
-    overrides += ['trainer.resume_from_path=' + str(checkpoint / 'global_step_3')]
+    overrides += ['trainer.resume_from_path=' + str(args.resume_from or checkpoint / 'global_step_3')]
 if args.entropy_chunk_size:
     overrides += ['actor_rollout_ref.actor.entropy_from_logits_with_chunking=true',
                   '+actor_rollout_ref.actor.entropy_chunk_size=' + str(args.entropy_chunk_size),

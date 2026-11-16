@@ -163,6 +163,7 @@ def run_mopd_step(actor, optimizer, batch, model_config, device):
     reference_optimizer = torch.optim.AdamW(reference_masters, foreach=False,
                                            **optimizer._options(optimizer.param_groups[0]))
     raw_clip = torch.nn.utils.clip_grad_norm_
+    raw_apply_clip = torch.nn.utils.clip_grads_with_norm_
 
     def checked_step():
         expected_means, snapshots = [], []
@@ -188,10 +189,20 @@ def run_mopd_step(actor, optimizer, batch, model_config, device):
         assert ranks_differ, 'rank-local gradients unexpectedly identical before CPU reduce'
         for parameter, mean in zip(reference_masters, expected_means, strict=True):
             parameter.grad = mean.clone()
-        reference_norm = raw_clip(reference_masters, config.grad_clip)
+        if optimizer.norm_mode == 'fp64':
+            # Independent full-vector FP64 reference is small in this fixture;
+            # do not reuse the production chunked norm implementation here.
+            reference_norm64 = torch.linalg.vector_norm(torch.cat([
+                p.grad.double().reshape(-1) for p in reference_masters]))
+            coefficient = (config.grad_clip / (reference_norm64 + 1e-6)).clamp(max=1)
+            for parameter in reference_masters:
+                parameter.grad = (parameter.grad.double() * coefficient).float()
+            reference_norm = reference_norm64.float()
+        else:
+            reference_norm = raw_clip(reference_masters, config.grad_clip)
         assert reference_norm > config.grad_clip, 'fixture must exercise nontrivial clipping'
 
-        def check_cpu_clip(parameters, max_norm, *args, **kwargs):
+        def check_before_clip(parameters, max_norm):
             parameters = list(parameters)
             assert rank == optimizer.owner_rank, 'only the owner may reduce/clip CPU gradients'
             assert max_norm == config.grad_clip
@@ -201,12 +212,26 @@ def run_mopd_step(actor, optimizer, batch, model_config, device):
                 assert parameter.grad.data_ptr() == reduced.data_ptr(), 'Adam must consume the shared reduced buffer'
                 assert present.all()
                 torch.testing.assert_close(reduced, mean, atol=2e-7, rtol=2e-5)
-            norm = raw_clip(parameters, max_norm, *args, **kwargs)
-            torch.testing.assert_close(norm, reference_norm, atol=2e-7, rtol=2e-5)
+            return parameters
+
+        def check_after_clip(parameters):
             for parameter, reference_param in zip(parameters, reference_masters, strict=True):
                 torch.testing.assert_close(parameter.grad, reference_param.grad, atol=2e-7, rtol=2e-5)
             reductions.append(True)
+
+        def check_cpu_clip(parameters, max_norm, *args, **kwargs):
+            parameters = check_before_clip(parameters, max_norm)
+            norm = raw_clip(parameters, max_norm, *args, **kwargs)
+            torch.testing.assert_close(norm, reference_norm, atol=2e-7, rtol=2e-5)
+            check_after_clip(parameters)
             return norm
+
+        def check_cpu_fp64_clip(parameters, max_norm, total_norm, *args, **kwargs):
+            parameters = check_before_clip(parameters, max_norm)
+            assert total_norm.dtype == torch.float64
+            torch.testing.assert_close(total_norm, reference_norm64, atol=1e-12, rtol=1e-12)
+            raw_apply_clip(parameters, max_norm, total_norm, *args, **kwargs)
+            check_after_clip(parameters)
 
         raw_reduce = optimizer._reduce_chunk
         def check_workspace(segments):
@@ -217,10 +242,13 @@ def run_mopd_step(actor, optimizer, batch, model_config, device):
 
         with patch.object(optimizer, '_reduce_chunk', side_effect=check_workspace), \
                 patch('torch.nn.utils.clip_grad_norm_', side_effect=check_cpu_clip), \
+                patch('torch.nn.utils.clip_grads_with_norm_', side_effect=check_cpu_fp64_clip), \
                 patch.object(dist, 'broadcast', side_effect=AssertionError('GPU parameter broadcast during update')):
             norm = DataParallelPPOActor._optimizer_step(learner)
         torch.testing.assert_close(norm.cpu(), reference_norm, atol=2e-7, rtol=2e-5)
-        assert len(reductions) == int(rank == optimizer.owner_rank)
+        reduction_counts = [None] * world_size
+        dist.all_gather_object(reduction_counts, len(reductions))
+        assert reduction_counts == [int(r == optimizer.owner_rank) for r in range(world_size)]
         # Local GPU gradients remain local even after the CPU reduction/update.
         for (parameter, _, _), values, (_, reduced), reference_param in zip(
                 optimizer.pairs, snapshots, optimizer.grad_buffers, reference_masters, strict=True):
@@ -257,6 +285,6 @@ def run_mopd_step(actor, optimizer, batch, model_config, device):
     if rank == 0:
         print('GPU_MOPD_PASS ' + json.dumps({'samples': reports, 'teacher_max_abs_error_all_ranks': max_error.item(),
               'sequential_teachers': 3, 'signal_reference': True, 'gradient_sync': 'cpu_reduce', 'local_gradients_match_reference': True,
-              'local_gradients_differ': True, 'cpu_mean_before_clip_matches': True,
+              'local_gradients_differ': True, 'cpu_mean_before_clip_matches': True, 'norm_mode': optimizer.norm_mode,
               'cpu_clip_and_adam_reference': True, 'gpu_parameter_broadcast': False,
               'cpu_optimizer_calls': calls.item(), 'student_replicas_equal': True}), flush=True)

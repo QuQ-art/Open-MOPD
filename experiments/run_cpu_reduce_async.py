@@ -15,12 +15,16 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--output', required=True)
 parser.add_argument('--benchmark-only', action='store_true')
 parser.add_argument('--closed-loop-only', action='store_true')
+parser.add_argument('--patterned-gradients', action='store_true')
+parser.add_argument('--rounds', type=int, default=3)
 args = parser.parse_args()
 root = Path(args.output)
 for name in ('logs', 'reports', 'profiles'):
     (root / name).mkdir(parents=True, exist_ok=True)
 if (root / 'logs/benchmark.log').exists():
     raise FileExistsError(root)
+if args.closed_loop_only and (root / 'logs/closed_loop.log').exists():
+    raise FileExistsError(root / 'logs/closed_loop.log')
 since = None
 with (root / 'profiles/idle_gate.log').open('w') as fp:
     while True:
@@ -66,7 +70,8 @@ owner = CPUStateStore.create()
 try:
     run('benchmark', [sys.executable, '-m', 'torch.distributed.run', '--standalone', '--nproc_per_node=4',
                      str(repo / 'training/verl/tests/multi_gpu/benchmark_cpu_reduce.py'),
-                     '--output', str(root / 'reports/benchmark.json')],
+                     '--output', str(root / 'reports/benchmark.json'), '--rounds', str(args.rounds)] +
+                    (['--patterned-gradients'] if args.patterned_gradients else []),
         dict(os.environ, **{ENV_NAME: owner.namespace}, OMP_NUM_THREADS='8'))
 finally:
     owner.unlink()
