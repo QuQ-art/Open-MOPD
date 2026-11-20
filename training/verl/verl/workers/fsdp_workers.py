@@ -1254,7 +1254,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if self._multi_gpu and any(self.config.rollout.get(key, False) for key in (
             "student_teacher_pipeline", "teacher_forward_overlap", "teacher_param_prefetch", "pipeline_overlap"
         )):
-            raise ValueError("multi-GPU teacher slots require sequential scoring with all overlap disabled")
+            raise ValueError("multi-GPU teacher slots cannot be combined with the other overlap modes")
         roles = ["rm"] + sorted(
             (name for name in self.fused_worker_dict if name.startswith("mt_rm_")),
             key=lambda name: int(name.removeprefix("mt_rm_")),
@@ -1282,7 +1282,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 teacher.reward_module, f"teacher CPU source {teacher.config.model.path}"
             )
         pipeline_type = TeacherLayerPipeline
-        pipeline_kwargs = {"sequential": True} if self._multi_gpu else {}
+        pipeline_kwargs = {}
+        if self._multi_gpu:
+            mode = self.config.rollout.get("teacher_layer_pipeline_mode", "sequential")
+            if mode not in ("sequential", "prefetch"):
+                raise ValueError("teacher_layer_pipeline_mode must be sequential or prefetch")
+            pipeline_kwargs = {
+                "sequential": mode == "sequential",
+                "shared_staging_mb": self.config.rollout.get("teacher_layer_pipeline_staging_mb", 128),
+            }
         if self.config.rollout.get("student_teacher_pipeline", False):
             from verl.workers.student_teacher_pipeline import StudentTeacherPipeline
 
@@ -1313,8 +1321,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         for teacher in teachers:
             teacher._teacher_layer_pipeline = pipeline
         print(
-            f"Teacher layer pipeline: {pipeline.names}, {len(pipeline.slots)} shared slots, "
-            f"{pipeline.bytes / 2**20:.1f} MiB total"
+            f"Teacher layer pipeline: rank={self.rank if hasattr(self, 'rank') else -1} pid={os.getpid()} "
+            f"{pipeline.names}, {len(pipeline.slots)} shared slots, "
+            f"{pipeline.bytes / 2**20:.1f} MiB total, sequential={pipeline.sequential}, "
+            f"pinned staging={getattr(pipeline, 'staging_bytes', 0) / 2**20:.1f} MiB"
         )
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="actor"))
@@ -1511,6 +1521,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @memory_stage("compute_log_prob")
     @memory_phase("scoring")
     def compute_log_prob(self, data: DataProto):
+        if data.meta_info.get("_openmopd_teacher_profile_replay", False):
+            with _openmopd_nvtx("profile::teacher_replay::Student"):
+                return self._compute_log_prob(data)
         return self._compute_log_prob(data)
 
     def _compute_log_prob(self, data: DataProto, teacher_forward_callback=None):
@@ -3481,6 +3494,10 @@ class RewardModelWorker(Worker, DistProfilerExtension):
     @DistProfiler.annotate(color="brown")
     @memory_phase("scoring")
     def compute_rm_score(self, data: DataProto, kl_estimator="k1"):
+        if data.meta_info.get("_openmopd_teacher_profile_replay", False):
+            name = os.path.basename(str(self.config.model.path).rstrip("/"))
+            with _openmopd_nvtx(f"profile::teacher_replay::{name}"):
+                return self._compute_rm_score(data, kl_estimator=kl_estimator)
         return self._compute_rm_score(data, kl_estimator=kl_estimator)
 
     def _compute_rm_score(self, data: DataProto, kl_estimator="k1", precomputed_logits=None):
@@ -3491,8 +3508,8 @@ class RewardModelWorker(Worker, DistProfilerExtension):
         shared_store = getattr(self, "_shared_teacher_store", None)
         if shared_store is not None:
             pipeline = getattr(self, "_teacher_layer_pipeline", None)
-            if precomputed_logits is not None or (pipeline is not None and not pipeline.sequential):
-                raise ValueError("shared multi-GPU teachers require sequential scoring from shared CPU weights")
+            if precomputed_logits is not None:
+                raise ValueError("shared multi-GPU teachers do not support precomputed teacher logits")
             shared_store.assert_shared_sources(self.reward_module)
 
         token_batch = data.meta_info.get("pipeline_token_batch", False)

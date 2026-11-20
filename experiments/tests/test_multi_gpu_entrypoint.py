@@ -77,6 +77,21 @@ class MultiGPUEntrypointTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn(message, result.stderr)
 
+    def test_teacher_slot_prefetch_configuration(self):
+        result = self.launch(OPENMOPD_N_GPUS_PER_NODE='4', TEACHER_LAYER_PIPELINE='true',
+                             TEACHER_LAYER_PIPELINE_MODE='prefetch', TEACHER_LAYER_PIPELINE_STAGING_MB='128')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('teacher_layer_pipeline_mode=prefetch', result.stdout)
+        for options, message in (
+            (('actor_rollout_ref.rollout.teacher_layer_pipeline_mode=invalid',), 'mode must be'),
+            (('actor_rollout_ref.rollout.teacher_layer_pipeline_staging_mb=1',), 'staging_mb'),
+            (('actor_rollout_ref.rollout.teacher_layer_pipeline=false',), 'requires teacher_layer_pipeline'),
+        ):
+            result = self.launch(*options, OPENMOPD_N_GPUS_PER_NODE='4', TEACHER_LAYER_PIPELINE='true',
+                                 TEACHER_LAYER_PIPELINE_MODE='prefetch')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+
     def test_visibility(self):
         result = self.launch(OPENMOPD_N_GPUS_PER_NODE='2', CUDA_VISIBLE_DEVICES='0')
         self.assertNotEqual(result.returncode, 0)

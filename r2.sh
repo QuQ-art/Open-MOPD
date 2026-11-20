@@ -23,6 +23,7 @@ while (($# > 0)); do
             printf 'Gradients/backend: PIPELINE_FP32_GRADIENTS=false, PIPELINE_OPTIMIZER_BACKEND=cpu (cpu/cuda).\n'
             printf 'TEACHER_PARAM_OFFLOAD=true applies to all three teachers; use Hydra overrides per teacher.\n'
             printf 'Teacher slot cap: TEACHER_LAYER_PIPELINE_MAX_MB=8192.\n'
+            printf 'Multi-GPU teacher slots: TEACHER_LAYER_PIPELINE_MODE=sequential|prefetch; TEACHER_LAYER_PIPELINE_STAGING_MB=128.\n'
             printf 'Sync diagnostics: VERIFY_WEIGHT_SYNC=false, SKIP_INITIAL_WEIGHT_SYNC=false (non-shared weights).\n'
             printf 'OPD: TOP_K_STRATEGY=only_stu, REWARD_WEIGHT_MODE=student_p, TEACHER_TEMPERATURE=1.0.\n'
             printf 'Rollout: ENFORCE_EAGER=false, ENABLE_CHUNKED_PREFILL=true, ENABLE_PREFIX_CACHING=true, FREE_CACHE_ENGINE=true.\n'
@@ -109,6 +110,8 @@ PIPELINE_GRADIENT_OFFLOAD="${PIPELINE_GRADIENT_OFFLOAD:-true}"
 STEP_MEMORY_ENABLED="${STEP_MEMORY_ENABLED:-true}"
 TEACHER_LAYER_PIPELINE="${TEACHER_LAYER_PIPELINE:-false}"
 TEACHER_LAYER_PIPELINE_MAX_MB="${TEACHER_LAYER_PIPELINE_MAX_MB:-8192}"
+TEACHER_LAYER_PIPELINE_MODE="${TEACHER_LAYER_PIPELINE_MODE:-sequential}"
+TEACHER_LAYER_PIPELINE_STAGING_MB="${TEACHER_LAYER_PIPELINE_STAGING_MB:-128}"
 optimizer_layer_default="${single_gpu_default}"
 if [[ "${STUDENT_TEACHER_PIPELINE}" == true || "${CPU_ADAM_ENABLED}" == true ]]; then
     optimizer_layer_default=false
@@ -252,6 +255,8 @@ cmd=("${python_bin}" -m verl.trainer.main_ppo
   actor_rollout_ref.rollout.pipeline_gradient_offload="${PIPELINE_GRADIENT_OFFLOAD}"
   actor_rollout_ref.rollout.teacher_layer_pipeline="${TEACHER_LAYER_PIPELINE}"
   actor_rollout_ref.rollout.teacher_layer_pipeline_max_mb="${TEACHER_LAYER_PIPELINE_MAX_MB}"
+  actor_rollout_ref.rollout.teacher_layer_pipeline_mode="${TEACHER_LAYER_PIPELINE_MODE}"
+  actor_rollout_ref.rollout.teacher_layer_pipeline_staging_mb="${TEACHER_LAYER_PIPELINE_STAGING_MB}"
   +actor_rollout_ref.rollout.reward_mode=mt_opd
   actor_rollout_ref.rollout.n=1 actor_rollout_ref.rollout.max_model_len=5120
   actor_rollout_ref.actor.ppo_mini_batch_size="${train_batch_size}"

@@ -255,3 +255,73 @@ adds a billion-element norm check without allocating a full input copy.
 transport/optimizer/resume tests, the patterned full-size regression, the MOPD
 closed loop, and three formal-model steps with pre/post-clipping diagnostics.
 All GPU launches retain the stable-idle gate.
+
+### Multi-GPU teacher parameter prefetch
+
+With shared CPU teachers and `teacher_layer_pipeline=true`, select
+`teacher_layer_pipeline_mode=sequential` (default) or `prefetch`. With `r2.sh`,
+set `TEACHER_LAYER_PIPELINE=true TEACHER_LAYER_PIPELINE_MODE=prefetch`.
+`TEACHER_LAYER_PIPELINE_STAGING_MB` is the total pinned capacity per rank,
+not per buffer; the default 128 MiB is split into two 64 MiB buffers. Values
+below 2 MiB and combinations with the other teacher overlap modes are rejected.
+Single-GPU behavior is unchanged.
+
+For prefetch, a rank-local worker thread copies mmap weight chunks into the
+bounded pinned buffers and queues H2D on a dedicated CUDA stream. Each slot's
+copy stream waits for its previous teacher's last-use event; each pinned buffer
+is reused only after its previous H2D event completes. FSDP pre-unshard waits
+for submission and then makes its stream wait for the slot-ready event. The
+root slot remains protected through model exit. Each teacher is still forwarded
+in Math, Code, IF order; this does not run simultaneous Teacher forwards.
+IF releases each slot with its last-use event. The next Student logprob
+forward queues Math H2D at its first linear layer, using those events as
+overwrite fences. This happens on every scoring cycle. A teacher-only call
+queues Math at forward entry. CUDA memcpy and kernel intervals determine the
+actual overlap.
+
+The four-rank slot test compares sequential and prefetch logits bitwise against
+ordinary FSDP, verifies slot addresses, forces delayed CUDA work, and checks
+mmap sources. Run it with `experiments/run_teacher_slots.py` as described above;
+`--model-root /home/xxf/Distill/models` uses the actual Teacher checkpoints.
+The `--closed-loop` option exercises prefetch in the MOPD/vLLM fixture. Output
+locations must be outside the repository on the designated experiment volume.
+
+For full training without profiler, use `experiments/run_phase4_continuous.py`
+with `--teacher-slots --teacher-mode sequential` or `--teacher-mode prefetch`.
+Add `--kv-mib 2048 --entropy-chunk-size 256 --gpu-memory-utilization 0.3
+--share-weights --reduce-mode async` for the current formal setup. The runner
+waits until all four GPUs have been idle for 60 seconds. Its `--phase resume`
+restores the step-3 checkpoint and continues to step 5.
+
+`scripts/local/profile_multi_gpu_teacher.sh <experiment-dir> sequential|prefetch`
+profiles steps 2 and 3 of the same formal configuration, generates rank-specific
+Nsight reports/SQLite, and invokes `collect_multi_teacher_nsys.py`. Its analyzer
+attributes CUDA runtime launches using issuing thread and NVTX range, then
+intersects the actual GPU H2D and forward kernel intervals per rank. CPU NVTX
+wait/copy times are reported separately and must not be interpreted as GPU
+wait or overlap. Profiling fixes the data seed to 2026 and saves batches for
+checking actual input equality; a fixed seed alone does not prove equality.
+The launcher accepts `OPENMOPD_NVTX_PATH` when the Python `nvtx` package is in
+an isolated directory. Use unprofiled runs for performance comparisons.
+
+For strict same-input comparisons, `experiments/run_teacher_prefetch_paired.py
+--output <new-dir> --source <saved-post-advantage-dir>` adds a scoring-only replay
+at warm steps 2 and 3. It scores the same saved production batch in each mode,
+records hashes of all eight input tensors and RPC wall times, discards the
+replay outputs, and continues the normal live training batch. Replay follows
+the live Math, Code, and IF scoring cycle so live Math consumes the copies
+submitted during Student logprob. The launcher then collects
+and analyzes separate four-rank Nsight traces in both modes. The normal scoring,
+reward, backward, optimizer and weight-publication paths are not replaced.
+Add `--with-student` to include Student logprob before the three Teacher calls
+in each fixed-input replay. This exercises the new Math H2D trigger. The
+report then measures the live and replay CUDA windows separately.
+This extra scoring uses GPU memory and may not fit if the live run has little
+headroom; an OOM in this measurement is not a production training pass.
+`experiments/summarize_teacher_prefetch_paired.py <new-dir>` compares the
+unprofiled timings and the actual GPU intervals after checking the input hashes.
+Each run waits for four idle GPUs before launch. If another GPU process appears
+after launch, the default is to continue and record its PID and sampled times;
+performance measured during contention must be interpreted accordingly. Set
+`OPENMOPD_EXTERNAL_GPU_POLICY=interrupt` only to opt into interrupting this
+experiment on contention; it never terminates the other process.

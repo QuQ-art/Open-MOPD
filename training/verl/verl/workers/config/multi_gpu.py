@@ -56,6 +56,14 @@ def validate_multi_gpu(get):
                 "teacher_forward_overlap", "teacher_param_prefetch", "pipeline_overlap", "cpu_adam_enabled",
                 "pipeline_fp32_gradients", "skip_initial_weight_sync"):
         require(get(prefix + key, False) is False, key + " must be false in multi-GPU mode")
+    teacher_mode = get(prefix + "teacher_layer_pipeline_mode", "sequential")
+    require(teacher_mode in ("sequential", "prefetch"),
+            "teacher_layer_pipeline_mode must be sequential or prefetch")
+    staging_mb = get(prefix + "teacher_layer_pipeline_staging_mb", 128)
+    require(type(staging_mb) is int and staging_mb >= 2,
+            "teacher_layer_pipeline_staging_mb must be an integer >= 2")
+    require(teacher_mode != "prefetch" or get(prefix + "teacher_layer_pipeline", False),
+            "teacher prefetch requires teacher_layer_pipeline=true")
     if get(prefix + "teacher_layer_pipeline", False):
         require(state_mode == "shared", "teacher_layer_pipeline requires shared CPU teacher state")
         for teacher in ("reward_model", "mt_reward_model_1", "mt_reward_model_2"):

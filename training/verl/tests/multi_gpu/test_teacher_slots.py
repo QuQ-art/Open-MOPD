@@ -41,6 +41,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output', required=True)
     parser.add_argument('--model-root')
+    parser.add_argument('--mode', choices=('sequential', 'prefetch', 'both'), default='both')
     args = parser.parse_args()
     device = int(os.environ['LOCAL_RANK'])
     torch.cuda.set_device(device)
@@ -99,52 +100,71 @@ def main():
                   'idle_allocated': torch.cuda.memory_allocated()}
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        roles = dict(zip(('rm', 'mt_rm_1', 'mt_rm_2'), teachers))
-        actor = SimpleNamespace(
-            world_size=4, _multi_gpu=True, ulysses_sequence_parallel_size=1, fused_worker_dict=roles,
-            get_fused_worker_by_name=roles.get,
-            config=OmegaConf.create({'rollout': {'teacher_layer_pipeline_max_mb': 8192}}))
-        inspect.unwrap(ActorRolloutRefWorker.prepare_teacher_layer_pipeline)(actor)
-        pipeline = actor._scoring_layer_pipeline
-        assert pipeline.sequential and pipeline.stream is None
-        pointers = {name: slot.tensor.data_ptr() for name, slot in pipeline.slots.items()}
-        # No copy is allowed during student scoring in the sequential path.
-        pipeline.prefetch_first()
-        assert pipeline.copy_counts == [0, 0, 0]
-        errors = []
-        hooks = []
-        for index, modules in enumerate(pipeline.modules):
-            for name, module in modules.items():
-                def check_slot(mod, inputs, wrapper=module, n=name):
-                    assert wrapper._handle.flat_param.data_ptr() == pointers[n]
-                hooks.append(module._fsdp_wrapped_module.register_forward_pre_hook(check_slot))
-        for cycle in range(2):
-            for index, teacher in enumerate(teachers):
-                teacher._shared_teacher_store.assert_shared_sources(teacher.reward_module)
-                actual = score(teacher).cpu()
+        results = {}
+        for mode in (('sequential', 'prefetch') if args.mode == 'both' else (args.mode,)):
+            roles = dict(zip(('rm', 'mt_rm_1', 'mt_rm_2'), teachers))
+            staging_mib = 128 if args.model_root else 2
+            actor = SimpleNamespace(
+                world_size=4, _multi_gpu=True, ulysses_sequence_parallel_size=1, fused_worker_dict=roles,
+                get_fused_worker_by_name=roles.get,
+                config=OmegaConf.create({'rollout': {'teacher_layer_pipeline_max_mb': 8192,
+                                                    'teacher_layer_pipeline_mode': mode,
+                                                    'teacher_layer_pipeline_staging_mb': staging_mib}}))
+            inspect.unwrap(ActorRolloutRefWorker.prepare_teacher_layer_pipeline)(actor)
+            pipeline = actor._scoring_layer_pipeline
+            assert pipeline.sequential == (mode == 'sequential')
+            pointers = {name: slot.tensor.data_ptr() for name, slot in pipeline.slots.items()}
+            if mode == 'prefetch':
+                assert pipeline.staging_bytes == staging_mib * 1024 * 1024
+                assert all(buffer.is_pinned() for buffer in pipeline.staging)
+            hooks = []
+            for modules in pipeline.modules:
+                for name, module in modules.items():
+                    def check_slot(mod, inputs, wrapper=module, n=name):
+                        assert wrapper._handle.flat_param.data_ptr() == pointers[n]
+                        # Delay parameter-consuming kernels to stress the slot last-use event.
+                        if mode == 'prefetch':
+                            torch.cuda._sleep(1000000)
+                    hooks.append(module._fsdp_wrapped_module.register_forward_pre_hook(check_slot))
+            outputs = []
+            for cycle in range(2):
+                completed_copies = cycle * len(pointers)
+                assert pipeline.copy_counts == [completed_copies] * 3
+                pipeline.prefetch_first()
+                math_copies = completed_copies + (len(pointers) if mode == 'prefetch' else 0)
+                assert pipeline.copy_counts == [math_copies, completed_copies, completed_copies]
+                for index, teacher in enumerate(teachers):
+                    teacher._shared_teacher_store.assert_shared_sources(teacher.reward_module)
+                    outputs.append((index, score(teacher)))
+                    for module in pipeline.modules[index].values():
+                        flat = module._handle.flat_param
+                        assert flat.device.type == 'cpu'
+                        assert flat.data_ptr() == flat._openmopd_shared_cpu.data_ptr()
+                    assert pointers == {name: slot.tensor.data_ptr() for name, slot in pipeline.slots.items()}
+            errors = []
+            for index, actual in outputs:
+                actual = actual.cpu()
                 torch.testing.assert_close(actual, baseline[index], atol=0, rtol=0)
                 errors.append(float((actual.float() - baseline[index].float()).abs().max()))
-                for module in pipeline.modules[index].values():
-                    flat = module._handle.flat_param
-                    assert flat.device.type == 'cpu'
-                    assert flat.data_ptr() == flat._openmopd_shared_cpu.data_ptr()
-                assert pointers == {name: slot.tensor.data_ptr() for name, slot in pipeline.slots.items()}
-        torch.cuda.synchronize()
-        after = {'peak_allocated': torch.cuda.max_memory_allocated(),
-                 'peak_reserved': torch.cuda.max_memory_reserved(),
-                 'idle_allocated': torch.cuda.memory_allocated()}
-        assert pipeline.copy_counts == [2 * len(pointers)] * 3
-        for hook in hooks:
-            hook.remove()
-        pipeline.close()
+            torch.cuda.synchronize()
+            after = {'peak_allocated': torch.cuda.max_memory_allocated(),
+                     'peak_reserved': torch.cuda.max_memory_reserved(),
+                     'idle_allocated': torch.cuda.memory_allocated()}
+            expected_copies = [2 * len(pointers)] * 3
+            assert pipeline.copy_counts == expected_copies
+            results[mode] = {'memory': after, 'slot_bytes': pipeline.bytes, 'slots_count': len(pointers),
+                             'staging_bytes': pipeline.staging_bytes, 'max_logit_errors': errors,
+                             'copies': pipeline.copy_counts}
+            for hook in hooks:
+                hook.remove()
+            pipeline.close()
+            for teacher in teachers:
+                teacher._teacher_layer_pipeline = None
         # Restoring ordinary FSDP must retain valid mmap sources and logits.
         for index, teacher in enumerate(teachers):
             torch.testing.assert_close(score(teacher).cpu(), baseline[index], atol=0, rtol=0)
             teacher._shared_teacher_store.assert_shared_sources(teacher.reward_module)
-        report = {'rank': rank, 'baseline': before, 'slots': after, 'slot_bytes': pipeline.bytes,
-                  'slots_count': len(pointers), 'max_logit_errors': errors,
-                  'copies': pipeline.copy_counts, 'model_root': args.model_root,
-                  'peak_allocated_delta': after['peak_allocated'] - before['peak_allocated']}
+        report = {'rank': rank, 'baseline': before, 'modes': results, 'model_root': args.model_root}
         reports = [None] * 4
         dist.all_gather_object(reports, report)
         if rank == 0:

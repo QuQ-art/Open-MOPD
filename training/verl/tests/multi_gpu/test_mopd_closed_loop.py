@@ -113,7 +113,9 @@ def run_mopd_step(actor, optimizer, batch, model_config, device):
     pipeline_worker = SimpleNamespace(
         world_size=4, _multi_gpu=True, ulysses_sequence_parallel_size=1, fused_worker_dict=roles,
         get_fused_worker_by_name=roles.get,
-        config=OmegaConf.create({'rollout': {'teacher_layer_pipeline_max_mb': 8192}}))
+        config=OmegaConf.create({'rollout': {'teacher_layer_pipeline_max_mb': 8192,
+                                           'teacher_layer_pipeline_mode': 'prefetch',
+                                           'teacher_layer_pipeline_staging_mb': 2}}))
     inspect.unwrap(ActorRolloutRefWorker.prepare_teacher_layer_pipeline)(pipeline_worker)
     for index, scorer in enumerate(scorers):
         actual = scorer._compute_rm_score(batch).batch['teacher_on_student_log_probs']

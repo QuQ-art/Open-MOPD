@@ -125,8 +125,8 @@ class SharedTeacherStore:
     def h2d_source(flat):
         """Return the actual mmap shard, without pin_memory() creating a replica.
 
-        Sequential teacher slots use a blocking copy from this pageable source.
-        Future asynchronous transfers must register/stage explicitly instead.
+        Sequential slots copy from this pageable source. Asynchronous slots copy
+        bounded chunks into their own pinned staging buffers before H2D.
         """
         source = getattr(flat, "_openmopd_shared_cpu", None)
         shard = flat._local_shard

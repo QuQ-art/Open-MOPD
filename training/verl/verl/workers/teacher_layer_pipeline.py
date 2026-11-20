@@ -14,8 +14,9 @@
 """One teacher's worth of CUDA slots, handed to the next teacher layer by layer.
 
 Sequential mode copies the active teacher from shared CPU mappings before its
-forward, with no prefetch or private pinned replica. The asynchronous single-GPU
-mode is retained below.
+forward. Multi-GPU prefetch uses a bounded pinned staging pool and starts the
+first teacher's copies during each student scoring cycle. The standalone
+single-GPU teacher ring retains its cyclic handoff.
 
 Frozen FSDP1 teachers execute in a fixed ring. After each FSDP wrapper returns,
 its compute stream records the last use of that slot; a copy stream waits for
@@ -25,6 +26,7 @@ The root slot (including tied embeddings/head) is released only at model exit.
 """
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 
@@ -38,15 +40,18 @@ from torch.distributed.fsdp._runtime_utils import _lazy_init
 class _Slot:
     tensor: torch.Tensor
     owner: int | None = None
+    # Copy completion when assigned, previous GPU use when free.
     ready: torch.cuda.Event | None = None
     in_use: bool = False
+    pending: object = None
 
 
 class TeacherLayerPipeline:
     """Inference-only NO_SHARD with identical rank-local FSDP wrapping.
 
     sequential=True uses blocking copies directly from shared CPU mappings.
-    The default retains the single-GPU pinned-memory prefetch ring.
+    With shared mmap shards, asynchronous mode stages into a bounded pinned
+    buffer pair. Otherwise it retains the single-GPU pinned-shard prefetch ring.
 
     Each wrapper must execute exactly once per forward, under no_grad. Parameters
     must remain immutable and may only be used inside their owning wrapper (root
@@ -54,13 +59,15 @@ class TeacherLayerPipeline:
     aliases or launch parameter-consuming work on unsynchronized side streams.
     """
 
-    def __init__(self, models: list[FSDP], names: list[str], max_mb: int, slot_tensors=None, *, sequential=False):
+    def __init__(self, models: list[FSDP], names: list[str], max_mb: int, slot_tensors=None, *, sequential=False,
+                 shared_staging_mb=128):
         if len(models) < 2 or len(models) != len(names) or len(set(names)) != len(names):
             raise ValueError("teacher layer pipeline requires at least two distinct named teachers")
         if max_mb <= 0:
             raise ValueError("teacher_layer_pipeline_max_mb must be positive")
         self.sequential = sequential
         self.modules = []
+        shared_sources = []
         signature = None
         for model in models:
             if not isinstance(model, FSDP):
@@ -77,8 +84,10 @@ class TeacherLayerPipeline:
             for name, module in modules.items():
                 handle = module._handle
                 source = handle.flat_param._local_shard
+                shared = getattr(handle.flat_param, "_openmopd_shared_cpu", None)
+                shared_sources.append(shared is not None)
                 if (
-                    (handle.world_size != 1 and not sequential)
+                    (handle.world_size != 1 and not sequential and shared is None)
                     or handle.uses_sharded_strategy
                     or not handle._offload_params
                     or handle._use_orig_params
@@ -92,12 +101,11 @@ class TeacherLayerPipeline:
                 if (
                     source.device.type != "cpu"
                     or handle.flat_param.requires_grad
-                    or (not sequential and not source.is_pinned())
+                    or (not sequential and shared is None and not source.is_pinned())
                     or handle.flat_param.device.type != "cpu"
                     or handle._training_state != HandleTrainingState.IDLE
                 ):
                     raise ValueError("teacher layer pipeline requires idle CPU shards (pinned for asynchronous mode)")
-                shared = getattr(handle.flat_param, "_openmopd_shared_cpu", None)
                 if shared is not None and shared.data_ptr() != source.data_ptr():
                     raise ValueError("teacher slot source must retain its shared CPU mapping")
                 if "pre_unshard" in handle.__dict__:
@@ -123,6 +131,24 @@ class TeacherLayerPipeline:
         self.names = names
         self.device = models[0].compute_device
         self.stream = None if sequential else torch.cuda.Stream(device=self.device)
+        if any(shared_sources) and not all(shared_sources):
+            raise ValueError("teacher pipeline cannot mix shared mmap and private CPU sources")
+        self.shared_staging = not sequential and all(shared_sources)
+        self.staging = []
+        self.staging_events = []
+        self.staging_index = 0
+        self.staging_bytes = 0
+        self.executor = None
+        if self.shared_staging:
+            if not isinstance(shared_staging_mb, int) or isinstance(shared_staging_mb, bool) or shared_staging_mb < 2:
+                raise ValueError("teacher shared staging budget must be at least 2 MiB")
+            capacity = (shared_staging_mb * 1024 * 1024 // 2 // 8) * 8
+            self.staging = [torch.empty(capacity, dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+            self.staging_events = [None, None]
+            self.staging_bytes = 2 * capacity
+            # The submit thread must not wait for a staging buffer: it must
+            # continue launching the current teacher's GPU kernels.
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="teacher-h2d")
         self.slots = {
             name: _Slot(
                 slot_tensors[name] if slot_tensors is not None
@@ -150,6 +176,10 @@ class TeacherLayerPipeline:
                 handle = module._handle
                 self.originals.append((handle, handle.pre_unshard))
                 handle.pre_unshard = partial(self._acquire, index, name)
+                self.hooks.append(module._fsdp_wrapped_module.register_forward_pre_hook(
+                    partial(self._forward_enter, index, name)))
+                self.hooks.append(module._fsdp_wrapped_module.register_forward_hook(
+                    self._forward_exit, always_call=True))
                 self.hooks.append(module.register_forward_hook(partial(self._release, index, name)))
             # Register after the root slot's release hook. Runs even if forward failed.
             self.hooks.append(model.register_forward_hook(partial(self._finish, index), always_call=True))
@@ -157,6 +187,12 @@ class TeacherLayerPipeline:
     def _check_live(self):
         if self.closed or self.broken:
             raise RuntimeError("teacher layer pipeline is closed or failed; discard the failed models")
+
+    def _forward_enter(self, index, name, module, args):
+        torch.cuda.nvtx.range_push(f"openmopd::compute::teacher_layer_forward::{self.names[index]}::{name or 'root'}")
+
+    def _forward_exit(self, module, args, output):
+        torch.cuda.nvtx.range_pop()
 
     def _stage(self, index, name, last_use=None):
         slot = self.slots[name]
@@ -168,17 +204,20 @@ class TeacherLayerPipeline:
             from verl.workers.multi_gpu.teacher_store import SharedTeacherStore
 
             source = SharedTeacherStore.h2d_source(flat)
-        if self.sequential:
-            if last_use is not None:
-                last_use.synchronize()
-            # Pageable mmap stays the actual H2D source; no private pinned replica.
-            slot.tensor.copy_(source, non_blocking=False)
-            slot.ready = torch.cuda.Event()
-            slot.ready.record(torch.cuda.current_stream(self.device))
-            slot.owner = index
-            self.copy_counts[index] += 1
+        slot.owner = index
+        self.copy_counts[index] += 1
+        if self.executor is not None:
+            slot.pending = self.executor.submit(self._stage_shared, index, name, source, last_use)
             return
         label = name or "root"
+        if self.sequential:
+            with torch.cuda.nvtx.range(f"openmopd::io::h2d::teacher_layer_prefetch::{self.names[index]}::{label}"):
+                if last_use is not None:
+                    last_use.synchronize()
+                slot.tensor.copy_(source, non_blocking=False)
+                slot.ready = torch.cuda.Event()
+                slot.ready.record(torch.cuda.current_stream(self.device))
+            return
         with (
             torch.cuda.stream(self.stream),
             torch.cuda.nvtx.range(f"openmopd::io::h2d::teacher_layer_prefetch::{self.names[index]}::{label}"),
@@ -189,11 +228,41 @@ class TeacherLayerPipeline:
             slot.tensor.record_stream(self.stream)
             slot.ready = torch.cuda.Event()
             slot.ready.record(self.stream)
-        slot.owner = index
-        self.copy_counts[index] += 1
+
+    def _stage_shared(self, index, name, source, last_use):
+        """Stage mmap chunks through two pinned buffers; each reuse waits for DMA."""
+        slot = self.slots[name]
+        label = name or "root"
+        with torch.cuda.device(self.device), torch.cuda.stream(self.stream), torch.cuda.nvtx.range(
+            f"openmopd::io::h2d::teacher_layer_prefetch::{self.names[index]}::{label}"
+        ):
+            if last_use is not None:
+                self.stream.wait_event(last_use)
+            src = source.view(-1)
+            dst = slot.tensor.view(-1)
+            chunk_elements = self.staging[0].numel() // source.element_size()
+            for start in range(0, src.numel(), chunk_elements):
+                staging_index = self.staging_index
+                self.staging_index = (staging_index + 1) % len(self.staging)
+                done = self.staging_events[staging_index]
+                if done is not None:
+                    with torch.cuda.nvtx.range("openmopd::wait::teacher_staging_reuse"):
+                        done.synchronize()
+                count = min(chunk_elements, src.numel() - start)
+                staging = self.staging[staging_index][:count * source.element_size()].view(source.dtype)
+                with torch.cuda.nvtx.range("openmopd::io::cpu::teacher_mmap_to_pinned"):
+                    staging.copy_(src[start:start + count])
+                dst[start:start + count].copy_(staging, non_blocking=True)
+                done = torch.cuda.Event()
+                done.record(self.stream)
+                self.staging_events[staging_index] = done
+            slot.tensor.record_stream(self.stream)
+            ready = torch.cuda.Event()
+            ready.record(self.stream)
+            return ready
 
     def prefetch_first(self):
-        """Prime the cold ring during student scoring; later cycles are already primed."""
+        """Queue the first teacher's missing copies from the student scoring hook."""
         self._check_live()
         if self.sequential:
             return  # No copying during student scoring.
@@ -209,7 +278,7 @@ class TeacherLayerPipeline:
     def _prime(self):
         for name, slot in self.slots.items():
             if slot.owner is None:
-                self._stage(0, name)
+                self._stage(0, name, slot.ready)
 
     def _begin(self, index, module, args):
         self._check_live()
@@ -224,6 +293,7 @@ class TeacherLayerPipeline:
                 for name in self.slots:
                     self._stage(index, name, self.slots[name].ready)
             elif index == 0:
+                # Also support teacher-only scoring with no student callback.
                 self._prime()
             self.active = (index, threading.get_ident())
             self.seen = set()
@@ -238,6 +308,10 @@ class TeacherLayerPipeline:
         if self.active != (index, threading.get_ident()) or name in self.seen:
             raise RuntimeError("teacher layers must execute exactly once within their model forward")
         slot = self.slots[name]
+        if slot.pending is not None:
+            with torch.cuda.nvtx.range("openmopd::wait::teacher_stage_submission"):
+                slot.ready = slot.pending.result()
+            slot.pending = None
         if slot.in_use or slot.owner != index or slot.ready is None:
             raise RuntimeError(f"teacher slot not staged for {self.names[index]}: {name}")
         stream = torch.cuda.current_stream(self.device)
@@ -265,7 +339,9 @@ class TeacherLayerPipeline:
         handle._use_unsharded_views(as_params=False)
         slot.in_use = False
         self.released.add(name)
-        if self.sequential:
+        # Shared mmap prefetch starts a new cycle during Student logprob. Keep
+        # the last-use fence until that callback submits the next Math copy.
+        if self.sequential or (self.shared_staging and index == len(self.names) - 1):
             slot.ready = last_use
             slot.owner = None
         else:
@@ -294,6 +370,11 @@ class TeacherLayerPipeline:
         if not self.lock.acquire(blocking=False):
             raise RuntimeError("cannot close teacher slots during a teacher forward")
         try:
+            if self.executor is not None:
+                self.executor.shutdown(wait=True)
+                for slot in self.slots.values():
+                    if slot.pending is not None:
+                        slot.pending.result()
             torch.cuda.synchronize(self.device)
             for hook in self.hooks:
                 hook.remove()
@@ -301,5 +382,6 @@ class TeacherLayerPipeline:
                 del handle.pre_unshard
             self.closed = True
             self.slots.clear()
+            self.staging.clear()
         finally:
             self.lock.release()

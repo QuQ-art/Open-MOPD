@@ -16,12 +16,18 @@ teacher_param_prefetch_max_mb: 768
 # Single-GPU, single-micro-batch primary teacher forward / student overlap.
 teacher_forward_overlap: false
 
-# Single-GPU MT-OPD: one shared parameter slot per matching FSDP layer.
+# MT-OPD: one shared parameter slot per matching FSDP layer.
 # Takes precedence over teacher_param_prefetch; one fixed micro-batch per scoring call.
 teacher_layer_pipeline: false
 
 # Cap on the entire persistent shared teacher parameter pool (MiB).
 teacher_layer_pipeline_max_mb: 8192
+
+# Multi-GPU shared mmap teachers: keep sequential as the default; prefetch is opt-in.
+teacher_layer_pipeline_mode: sequential
+
+# Total per-rank pinned staging capacity in MiB, split into two buffers.
+teacher_layer_pipeline_staging_mb: 128
 
 # Requires shared student weights, MT-OPD only_stu, and one optimizer step per batch.
 student_teacher_pipeline: false

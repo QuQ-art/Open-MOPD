@@ -204,6 +204,8 @@ class RolloutConfig(BaseConfig):
     # Replaces the single-shard prefetcher; independent of forward overlap.
     teacher_layer_pipeline: bool = False
     teacher_layer_pipeline_max_mb: int = 8192
+    teacher_layer_pipeline_mode: str = "sequential"
+    teacher_layer_pipeline_staging_mb: int = 128
 
     # One-step OPD with CPU Adam and decoder slots shared by student and teachers.
     student_teacher_pipeline: bool = False

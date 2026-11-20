@@ -2208,6 +2208,12 @@ class RayPPOTrainer:
                                         teacher_key: extra_raw.batch["teacher_on_student_log_probs"],
                                     }))
 
+                                if os.environ.get("OPENMOPD_TEACHER_REPLAY_DIR"):
+                                    # Live Math must consume the prefetch from live Student scoring.
+                                    from verl.trainer.ppo.teacher_profile_replay import run_teacher_profile_replay
+
+                                    run_teacher_profile_replay(self)
+
                                 domains = batch.non_tensor_batch.get("domain", None)
                                 if domains is None:
                                     raise ValueError(
