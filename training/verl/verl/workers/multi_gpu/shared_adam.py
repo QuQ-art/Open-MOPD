@@ -72,10 +72,15 @@ class SharedCPUAdamW(torch.optim.Optimizer):
     _backward_transport = None
 
     def __init__(self, optimizer, owner_rank, publisher, *, chunk_bytes=256 * 1024**2, reduce_mode=None,
-                 fsdp_model=None, async_update=False):
+                 fsdp_model=None, async_update=False, gradient_sync="cpu_reduce"):
+        if gradient_sync not in ("cpu_reduce", "gpu_reduce"):
+            raise ValueError("shared optimizer requires cpu_reduce or gpu_reduce")
         if type(chunk_bytes) is not int or chunk_bytes <= 0 or chunk_bytes % 4:
             raise ValueError("CPU reduce chunk_bytes must be a positive multiple of four")
+        self.gradient_sync = gradient_sync
         self.reduce_mode = reduce_mode or os.environ.get("OPENMOPD_CPU_REDUCE_MODE", "async")
+        self.measure_gradient_timing = os.environ.get("OPENMOPD_GRAD_TIMING", "0") == "1"
+        self._backward_timings = []
         self.norm_audit = os.environ.get("OPENMOPD_GRAD_NORM_AUDIT", "0") == "1"
         self.norm_mode = os.environ.get("OPENMOPD_GRAD_NORM_MODE", "fp64")
         if self.norm_mode not in ("fp32", "fp64"):
@@ -105,14 +110,24 @@ class SharedCPUAdamW(torch.optim.Optimizer):
         self.world_size = dist.get_world_size()
         self._prepared = False
         self.chunk_elements = chunk_bytes // 4
-        self.workspace = distributed_tensor(self.store, "gradient/workspace", "rank_slots",
-                                            (self.world_size, self.chunk_elements), torch.float32,
-                                            owner_rank=owner_rank)
-        self.workspaces = [self.workspace]
+        self.workspaces = []
         self.staging = []
         self.copy_stream = None
         self.last_reduce_metrics = {}
-        if self.reduce_mode != "serial":
+        self._gpu_reduction = None
+        if gradient_sync == "gpu_reduce":
+            from .gpu_reduce import GPUGradientReduction
+
+            parameters = (p for group in self.param_groups for p in group["params"])
+            self._gpu_reduction = GPUGradientReduction(
+                fsdp_model, self.store, owner_rank, self._owns_update, parameters, timing=self.measure_gradient_timing
+            )
+        else:
+            self.workspace = distributed_tensor(self.store, "gradient/workspace", "rank_slots",
+                                                (self.world_size, self.chunk_elements), torch.float32,
+                                                owner_rank=owner_rank)
+            self.workspaces.append(self.workspace)
+        if self._gpu_reduction is None and self.reduce_mode != "serial":
             self.workspaces.append(distributed_tensor(
                 self.store, "gradient/workspace", "rank_slots_1",
                 (self.world_size, self.chunk_elements), torch.float32, owner_rank=owner_rank))
@@ -147,16 +162,23 @@ class SharedCPUAdamW(torch.optim.Optimizer):
                 self.pairs.append((param, master, host))
                 masters.append(master)
                 present = allocate("gradient/present", torch.bool, shape=(self.world_size,))
-                reduced = allocate("gradient/reduced", torch.float32)
+                reduced = (
+                    allocate("gradient/reduced", torch.float32)
+                    if self._gpu_reduction is None else self._gpu_reduction.reduced_grads[id(param)]
+                )
                 self.grad_buffers.append((present, reduced))
             groups.append(dict(params=masters, **self._options(group)))
-        self.chunks = list(self._pack_chunks(range(len(self.pairs))))
+        self.chunks = list(self._pack_chunks(range(len(self.pairs)))) if self._gpu_reduction is None else []
         self._backward_layers = []
         self._backward_chunks = []
-        if (self.reduce_mode == "async" and isinstance(fsdp_model, FSDP)
+        if (self._gpu_reduction is None and self.reduce_mode == "async" and isinstance(fsdp_model, FSDP)
                 and os.environ.get("OPENMOPD_GRAD_D2H_OVERLAP", "1") == "1"):
             self._configure_backward_transport(fsdp_model)
-        if dist.get_rank() == owner_rank:
+        if self._gpu_reduction is not None and self._owns_update:
+            print(f"GPU_REDUCE_WORKSPACE backend=fsdp_no_shard owner_rank={owner_rank} "
+                  f"norm_mode={self.norm_mode} reduced_gradient_bytes={sum(p.numel() for p, _, _ in self.pairs)*4}",
+                  flush=True)
+        elif self._owns_update:
             print(f"CPU_REDUCE_WORKSPACE chunk_bytes_per_rank={chunk_bytes} "
                   f"workspace_bytes={sum(w.numel() * 4 for w in self.workspaces)} "
                   f"mode={self.reduce_mode} pinned_bytes_per_rank={sum(w.numel() * 4 for w in self.staging)} "
@@ -222,6 +244,15 @@ class SharedCPUAdamW(torch.optim.Optimizer):
     @staticmethod
     def _reduce_metrics():
         return dict(d2h_s=0.0, d2h_wait_s=0.0, staging_copy_s=0.0, cpu_reduce_s=0.0, barrier_s=0.0)
+
+    @contextmanager
+    def time_backward(self):
+        started = time.perf_counter()
+        begin, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        begin.record()
+        yield
+        end.record()
+        self._backward_timings.append((begin, end, time.perf_counter() - started))
 
     @contextmanager
     def final_backward(self):
@@ -303,12 +334,14 @@ class SharedCPUAdamW(torch.optim.Optimizer):
         self._require_published_update()
         started = time.perf_counter()
         streamed = self._backward_transport is not None
-        if not streamed:
+        if not streamed and self._gpu_reduction is None:
             self.last_reduce_metrics = self._reduce_metrics()
         rank = dist.get_rank()
         for (param, _, _), (present, _) in zip(self.pairs, self.grad_buffers, strict=True):
             present[rank] = param.grad is not None
-        if streamed:
+        if self._gpu_reduction is not None:
+            self.last_reduce_metrics = self._gpu_reduction.finish()
+        elif streamed:
             self._wait_for_backward_transport()
         elif self.reduce_mode == "serial":
             for segments in self.chunks:
@@ -370,6 +403,14 @@ class SharedCPUAdamW(torch.optim.Optimizer):
         dist.barrier()
         self._prepared = True
         self.last_reduce_metrics["clip_total_s"] = time.perf_counter() - started
+        if self._backward_timings:
+            device_seconds = 0.0
+            for begin, end, _ in self._backward_timings:
+                end.synchronize()
+                device_seconds += begin.elapsed_time(end) / 1000
+            self.last_reduce_metrics["backward_device_s"] = device_seconds
+            self.last_reduce_metrics["backward_wall_s"] = sum(wall for _, _, wall in self._backward_timings)
+            self._backward_timings.clear()
         return self.grad_norm.clone()
 
     def _transport_barrier(self, group=None):
@@ -595,6 +636,9 @@ class SharedCPUAdamW(torch.optim.Optimizer):
 
     def zero_grad(self, set_to_none=True):
         self._wait_for_backward_transport()
+        self._backward_timings.clear()
+        if self._gpu_reduction is not None:
+            self._gpu_reduction.reset()
         super().zero_grad(set_to_none=set_to_none)
         if not self.update_pending:
             for _, master, _ in self.pairs:

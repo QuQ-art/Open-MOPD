@@ -15,7 +15,7 @@
 """Replicated-DP components; independent of single-GPU pipelines.
 
 Shared mode uses named CPU mappings and an authoritative optimizer writer.
-Shared mode reduces gradients on CPU; separate mode retains FSDP reduction.
+Shared mode supports CPU reduction and FSDP GPU reduction.
 """
 import torch
 import torch.distributed as dist
@@ -115,7 +115,8 @@ def build_multi_gpu_optimizer(optimizer, config, *, fsdp_model=None):
         if type(optimizer).__name__ not in ("AdamW", "BF16StochasticAdamW"):
             raise ValueError("shared CPU state requires AdamW or BF16StochasticAdamW")
         return SharedCPUAdamW(optimizer, store.owner_rank, publisher, fsdp_model=fsdp_model,
-                              async_update=config.get("optimizer_async", False))
+                              async_update=config.get("optimizer_async", False),
+                              gradient_sync=config.get("gradient_sync", "cpu_reduce"))
     return MultiGPUOptimizer(optimizer, store, publisher)
 
 from .cpu_state_store import CPUStateStore

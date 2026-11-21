@@ -19,6 +19,7 @@ while (($# > 0)); do
             printf 'Environment: PYTHONNOUSERSITE=1; VLLM_USE_V2_MODEL_RUNNER defaults to 0.\n'
             printf 'Multi-GPU disables single-GPU overlap, shared actor/vLLM weights, CPUAdam slots, and token batching by default.\n'
             printf 'Multi-GPU: OPENMOPD_N_GPUS_PER_NODE=2 auto-enables replicated_dp; MULTI_GPU_CPU_STATE_MODE=shared|separate, MULTI_GPU_OPTIMIZER_OWNER_RANK=0, MULTI_GPU_OPTIMIZER_ASYNC=false.\n'
+            printf 'Shared CPU state: MULTI_GPU_GRADIENT_SYNC=cpu_reduce|gpu_reduce.\n'
             printf 'CPUAdam: CPU_ADAM_ENABLED=false, CPU_ADAM_ASYNC=null (true/false/null).\n'
             printf 'Gradients/backend: PIPELINE_FP32_GRADIENTS=false, PIPELINE_OPTIMIZER_BACKEND=cpu (cpu/cuda).\n'
             printf 'TEACHER_PARAM_OFFLOAD=true applies to all three teachers; use Hydra overrides per teacher.\n'

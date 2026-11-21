@@ -102,6 +102,7 @@ def ray_test():
 def gpu_worker():
     import copy
     import datetime
+    from contextlib import nullcontext
     from types import SimpleNamespace
     from unittest.mock import patch
     import torch
@@ -135,38 +136,59 @@ def gpu_worker():
         actor = FSDP(student, device_id=device, use_orig_params=True,
                      sharding_strategy=MultiGPUGradientSync.sharding_strategy(), sync_module_states=True)
         student_store.finish_initialization()
+        gpu_reduce = '--gpu-reduce' in sys.argv
+        gradient_sync = 'gpu_reduce' if gpu_reduce else 'cpu_reduce'
         optimizer = SharedCPUAdamW(torch.optim.AdamW(actor.parameters(), lr=0.01), 1,
-                                   MultiGPUWeightPublisher(1), chunk_bytes=28)
+                                   MultiGPUWeightPublisher(1), chunk_bytes=28, fsdp_model=actor if gpu_reduce else None,
+                                   gradient_sync=gradient_sync)
         reference_optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01, foreach=False)
         learner = SimpleNamespace(config=SimpleNamespace(grad_clip=0.1), actor_module=actor,
                                   actor_optimizer=optimizer)
         data = torch.arange(12, dtype=torch.float32).reshape(4, 3) / 12
-        assert len(optimizer.chunks) > 1
-        assert any(len(chunk) > 1 for chunk in optimizer.chunks), 'must pack across parameter boundaries'
-        assert optimizer.workspace.numel() * optimizer.workspace.element_size() == 4 * 28
-        assert not any(item['model'] == 'gradient/rank_slots' for item in optimizer.store.inventory())
-        expected_slots = 1 if optimizer.reduce_mode == 'serial' else 2
-        assert len(optimizer.workspaces) == expected_slots
-        assert all(buffer.is_pinned() for buffer in optimizer.staging)
-        assert sum(buffer.nbytes for buffer in optimizer.staging) == (0 if expected_slots == 1 else 56)
+        if gpu_reduce:
+            assert not optimizer.workspaces and not optimizer.staging
+            assert (optimizer._gpu_reduction.copy_done is not None) == (rank == optimizer.owner_rank)
+        else:
+            assert len(optimizer.chunks) > 1
+            assert any(len(chunk) > 1 for chunk in optimizer.chunks), 'must pack across parameter boundaries'
+            assert optimizer.workspace.numel() * optimizer.workspace.element_size() == 4 * 28
+            assert not any(item['model'] == 'gradient/rank_slots' for item in optimizer.store.inventory())
+            expected_slots = 1 if optimizer.reduce_mode == 'serial' else 2
+            assert len(optimizer.workspaces) == expected_slots
+            assert all(buffer.is_pinned() for buffer in optimizer.staging)
+            assert sum(buffer.nbytes for buffer in optimizer.staging) == (0 if expected_slots == 1 else 56)
+
+        def backward_context():
+            return nullcontext() if gpu_reduce else actor.no_sync()
+
         step_reports = []
         for expected_step in (1, 2):
-            with actor.no_sync():
+            with backward_context():
                 actor(data[rank:rank + 1].cuda()).square().mean().backward()
             reference(data).square().mean().backward()
-            # FSDP must leave rank-local gradients untouched before CPU reduction.
-            local = make_model()
-            local.load_state_dict(reference.state_dict())
-            local(data[rank:rank + 1]).square().mean().backward()
-            for actual, target in zip(student.parameters(), local.parameters(), strict=True):
-                torch.testing.assert_close(actual.grad.cpu(), target.grad, atol=2e-6, rtol=2e-5)
+            if gpu_reduce:
+                for actual, target in zip(student.parameters(), reference.parameters(), strict=True):
+                    replicas = [torch.empty_like(actual.grad) for _ in range(4)]
+                    dist.all_gather(replicas, actual.grad)
+                    for replica in replicas:
+                        torch.testing.assert_close(replica, actual.grad, atol=0, rtol=0)
+                    torch.testing.assert_close(actual.grad.cpu(), target.grad, atol=2e-6, rtol=2e-5)
+            else:
+                # FSDP leaves rank-local gradients untouched before CPU reduction.
+                local = make_model()
+                local.load_state_dict(reference.state_dict())
+                local(data[rank:rank + 1]).square().mean().backward()
+                for actual, target in zip(student.parameters(), local.parameters(), strict=True):
+                    torch.testing.assert_close(actual.grad.cpu(), target.grad, atol=2e-6, rtol=2e-5)
             gpu_means = []
-            for parameter in student.parameters():
-                mean = parameter.grad.detach().clone()
-                dist.all_reduce(mean)
-                gpu_means.append(mean.cpu() / dist.get_world_size())
+            if not gpu_reduce:
+                for parameter in student.parameters():
+                    mean = parameter.grad.detach().clone()
+                    dist.all_reduce(mean)
+                    gpu_means.append(mean.cpu() / dist.get_world_size())
             raw_reduce = optimizer._reduce_chunk
             def checked_reduce(segments):
+                assert not gpu_reduce, 'GPU gradients were reduced on the CPU again'
                 raw_reduce(segments)
                 for index, offset, _, size in segments:
                     actual = optimizer.grad_buffers[index][1].view(-1)[offset:offset + size]
@@ -208,16 +230,16 @@ def gpu_worker():
             parameters_before = [p.detach().clone() for p in student.parameters()]
             state_before = copy.deepcopy(optimizer.state_dict())
             version_before = optimizer.publisher.version
-            with actor.no_sync():
+            with backward_context():
                 output = actor(data[rank:rank + 1].cuda())
-                if rank == 3 and bad_value != float('inf'):
+                if rank == 3 and (gpu_reduce or bad_value != float('inf')):
                     def poison(gradient):
                         gradient = gradient.clone()
                         gradient.reshape(-1)[0] = bad_value
                         return gradient
                     output.register_hook(poison)
                 output.square().mean().backward()
-            if rank == 3 and bad_value == float('inf'):
+            if rank == 3 and bad_value == float('inf') and not gpu_reduce:
                 list(student.parameters())[-1].grad.view(-1)[-1] = bad_value  # last chunk
             with patch.object(optimizer.cpu_optimizer, 'step', wraps=optimizer.cpu_optimizer.step) as step, \
                     patch.object(dist, 'broadcast', side_effect=AssertionError('GPU parameter broadcast')):
@@ -261,7 +283,7 @@ def gpu_worker():
         assert pointers == [value.data_ptr() for item in optimizer.state.values() for value in item.values()]
 
         # Continue after restore to verify both moments and publication state.
-        with actor.no_sync():
+        with backward_context():
             actor(data[rank:rank + 1].cuda()).square().mean().backward()
         reference(data).square().mean().backward()
         DataParallelPPOActor._optimizer_step(learner)
@@ -277,26 +299,27 @@ def gpu_worker():
 
         # Delayed producer on a non-default stream, mixed rank-local absence,
         # and one globally absent parameter exercise event and zero-fill reuse.
-        producer = torch.cuda.Stream(device=device)
-        producer.wait_stream(torch.cuda.current_stream(device))
-        with torch.cuda.stream(producer):
-            torch.cuda._sleep(2_000_000)
-            for index, parameter in enumerate(student.parameters()):
-                if index == 1 or (index == 0 and rank == 3):
-                    parameter.grad = None
-                else:
-                    parameter.grad = torch.full_like(parameter, rank + 1)
-            norm = optimizer.clip_grad_norm_(float('inf'))
-        expected_squared = 0.0
-        for index, ((parameter, master, _), (_, reduced)) in enumerate(zip(
-                optimizer.pairs, optimizer.grad_buffers, strict=True)):
-            value = 0.0 if index == 1 else (1.5 if index == 0 else 2.5)
-            expected_squared += value * value * parameter.numel()
-            torch.testing.assert_close(reduced, torch.full_like(reduced, value), atol=0, rtol=0)
-            if rank == optimizer.owner_rank:
-                assert (master.grad is None) == (index == 1)
-        torch.testing.assert_close(norm, torch.tensor(expected_squared).sqrt(), atol=2e-6, rtol=2e-5)
-        optimizer.zero_grad()
+        if not gpu_reduce:
+            producer = torch.cuda.Stream(device=device)
+            producer.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(producer):
+                torch.cuda._sleep(2_000_000)
+                for index, parameter in enumerate(student.parameters()):
+                    if index == 1 or (index == 0 and rank == 3):
+                        parameter.grad = None
+                    else:
+                        parameter.grad = torch.full_like(parameter, rank + 1)
+                norm = optimizer.clip_grad_norm_(float('inf'))
+            expected_squared = 0.0
+            for index, ((parameter, master, _), (_, reduced)) in enumerate(zip(
+                    optimizer.pairs, optimizer.grad_buffers, strict=True)):
+                value = 0.0 if index == 1 else (1.5 if index == 0 else 2.5)
+                expected_squared += value * value * parameter.numel()
+                torch.testing.assert_close(reduced, torch.full_like(reduced, value), atol=0, rtol=0)
+                if rank == optimizer.owner_rank:
+                    assert (master.grad is None) == (index == 1)
+            torch.testing.assert_close(norm, torch.tensor(expected_squared).sqrt(), atol=2e-6, rtol=2e-5)
+            optimizer.zero_grad()
 
         teachers = []
         for index in range(3):
@@ -332,6 +355,7 @@ def gpu_worker():
         if rank == 0:
             print('GPU_SHARED_CPU_PASS ' + json.dumps({'models': models, 'allocations': len(inventory),
                   'bytes': sum(item['nbytes'] for item in inventory), 'ranks': 4,
+                  'gradient_sync': gradient_sync, 'rank_gradients_bitwise_equal': gpu_reduce,
                   'teacher_h2d_shared': True, 'adam_reference_pass': True,
                   'steps': step_reports, 'nonfinite_skipped_all_ranks': skipped,
                   'student_replicas_bitwise_equal': True,
@@ -501,12 +525,13 @@ def rollout_worker():
     """Exercise real worker weight publication and vLLM generation on four ranks."""
     import datetime
     import inspect
+    from contextlib import nullcontext
     from types import MethodType, SimpleNamespace
 
     import torch
     import torch.distributed as dist
     from torch.distributed.device_mesh import init_device_mesh
-    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP, MixedPrecision
     from transformers import AutoModelForCausalLM
 
     from verl import DataProto
@@ -532,30 +557,38 @@ def rollout_worker():
             lambda: AutoModelForCausalLM.from_pretrained(model_config.local_path, torch_dtype=torch.bfloat16),
             lambda: AutoModelForCausalLM.from_config(model_config.hf_config, torch_dtype=torch.bfloat16),
         )
-        actor = FSDP(student, device_id=device, use_orig_params=True,
+        gpu_reduce = '--gpu-reduce' in sys.argv
+        mixed_precision = MixedPrecision(param_dtype=torch.bfloat16, reduce_dtype=torch.float32) if gpu_reduce else None
+        actor = FSDP(student, device_id=device, use_orig_params=True, mixed_precision=mixed_precision,
                      sharding_strategy=MultiGPUGradientSync.sharding_strategy(), sync_module_states=True)
         store.finish_initialization()
         optimizer_async = '--optimizer-async' in sys.argv
         optimizer = SharedCPUAdamW(torch.optim.AdamW(actor.parameters(), lr=0.05), 1,
-                                   MultiGPUWeightPublisher(1), async_update=optimizer_async)
+                                   MultiGPUWeightPublisher(1), async_update=optimizer_async,
+                                   fsdp_model=actor if gpu_reduce else None,
+                                   gradient_sync='gpu_reduce' if gpu_reduce else 'cpu_reduce')
         config = RolloutConfig(
             name='vllm', dtype='bfloat16', prompt_length=3, response_length=2, max_model_len=16,
             tensor_model_parallel_size=1, data_parallel_size=1, pipeline_model_parallel_size=1,
             max_num_seqs=1, max_num_batched_tokens=16, enforce_eager=True, free_cache_engine=False,
             enable_chunked_prefill=False, enable_prefix_caching=False, gpu_memory_utilization=0.1,
-            load_format='dummy', temperature=0, ignore_eos=True, verify_weight_sync=True,
+            load_format='dummy', temperature=0, ignore_eos=True, verify_weight_sync=not gpu_reduce,
+            share_weights=gpu_reduce,
             multi_gpu={'enable': True, 'cpu_state_mode': 'shared'},
             engine_kwargs={'vllm': {'kv_cache_memory_bytes': 16 * 1024 * 1024}},
         )
         mesh = init_device_mesh('cuda', (4, 1, 1), mesh_dim_names=('dp', 'tp', 'pp'))
-        rollout = vLLMRollout(config, model_config, mesh)
+        rollout_kwargs = (
+            {'actor_parameters': dict(student.named_parameters(remove_duplicate=False))} if gpu_reduce else {}
+        )
+        rollout = vLLMRollout(config, model_config, mesh, **rollout_kwargs)
         # Bypass Ray scheduling and expensive production model construction only;
         # use the actual worker rollout_mode/generate_sequences/trainer_mode bodies.
         worker = SimpleNamespace(
             config=SimpleNamespace(rollout=config), rollout=rollout,
             actor_module_fsdp=actor, actor_optimizer=optimizer, _is_actor=True, _is_rollout=True,
             _multi_gpu=True, _multi_gpu_async_adam=optimizer_async,
-            _share_rollout_weights=False, _is_offload_param=False,
+            _share_rollout_weights=gpu_reduce, _is_offload_param=False,
             base_sync_done=True, _rollout_weight_sync_count=0,
             generation_config=model_config.generation_config, gen_random_states=torch.cuda.get_rng_state(),
         )
@@ -612,15 +645,34 @@ def rollout_worker():
             from test_mopd_closed_loop import run_mopd_step
             run_mopd_step(actor, optimizer, before, model_config, device)
         else:
-            with actor.no_sync():
+            def backward():
                 logits = actor(prompt).logits
                 # Different per-rank targets ensure this is a real distributed update.
                 torch.nn.functional.cross_entropy(logits[:, -1].float(),
                                                  torch.tensor([7 + rank], device=device)).backward()
+
+            expected_reduced = []
+            if gpu_reduce:
+                with actor.no_sync():
+                    backward()
+                for param in student.parameters():
+                    local = param.grad.float()
+                    gradients = [torch.empty_like(local) for _ in range(4)]
+                    dist.all_gather(gradients, local)
+                    expected_reduced.append(torch.stack(gradients).double().mean(0).float().cpu())
+                optimizer.zero_grad()
+            with nullcontext() if gpu_reduce else actor.no_sync():
+                backward()
             learner = SimpleNamespace(config=SimpleNamespace(grad_clip=1.0), actor_module=actor,
                                       actor_optimizer=optimizer)
             norm = DataParallelPPOActor._optimizer_step(learner)
             assert torch.isfinite(norm)
+            if gpu_reduce:
+                squared = sum(expected.double().square().sum() for expected in expected_reduced)
+                coefficient = min(1.0, (squared.sqrt().item() + 1e-6) ** -1)
+                torch.testing.assert_close(norm, squared.sqrt().float(), atol=2e-6, rtol=2e-5)
+                for (_, reduced), expected in zip(optimizer.grad_buffers, expected_reduced, strict=True):
+                    torch.testing.assert_close(reduced, expected * coefficient, atol=2e-6, rtol=2e-5)
             expected_step = int(not optimizer_async)
             assert all(state['step'].item() == expected_step for state in optimizer.state.values())
         if optimizer_async:
@@ -664,6 +716,7 @@ def rollout_worker():
                 'ranks': 4, 'versions': [before.meta_info['rollout_policy_version'],
                                        after.meta_info['rollout_policy_version']],
                 'real_vllm': True, 'all_runtime_weights_match_student': True,
+                'gradient_sync': optimizer.gradient_sync, 'shared_vllm_weights': gpu_reduce,
                 'next_tokens_match_updated_hf': True, 'adam_step': 1,
                 'validation_flushed_pending_adam': optimizer_async,
                 'before_tokens': before.batch['responses'].tolist(),
@@ -673,18 +726,23 @@ def rollout_worker():
         dist.destroy_process_group()
 
 
-def create_rollout_fixture(path):
+def create_rollout_fixture(path, *, gpu_reduce=False):
     import torch
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
-    from transformers import PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
+    from transformers import PreTrainedTokenizerFast
+
+    if gpu_reduce:
+        from transformers import SmolLM3Config as ModelConfig, SmolLM3ForCausalLM as Model
+    else:
+        from transformers import Qwen2Config as ModelConfig, Qwen2ForCausalLM as Model
 
     torch.manual_seed(4321)
-    config = Qwen2Config(vocab_size=64, hidden_size=128, intermediate_size=256,
+    config = ModelConfig(vocab_size=64, hidden_size=128, intermediate_size=256,
                          num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=2,
                          max_position_embeddings=32, bos_token_id=1, eos_token_id=2, pad_token_id=0,
                          tie_word_embeddings=False, attention_dropout=0.0)
-    Qwen2ForCausalLM(config).to(dtype=torch.bfloat16).save_pretrained(path)
+    Model(config).to(dtype=torch.bfloat16).save_pretrained(path)
     vocab = {'[PAD]': 0, '[BOS]': 1, '[EOS]': 2, '[UNK]': 3,
              **{f'token{i}': i for i in range(4, 64)}}
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel(vocab, unk_token='[UNK]')),
@@ -839,7 +897,7 @@ def gpu_test():
     fixture = tempfile.TemporaryDirectory(prefix='openmopd-rollout-') if '--rollout' in sys.argv else None
     try:
         if fixture is not None:
-            create_rollout_fixture(fixture.name)
+            create_rollout_fixture(fixture.name, gpu_reduce='--gpu-reduce' in sys.argv)
             env['OPENMOPD_TEST_MODEL'] = fixture.name
             env['VLLM_ENABLE_V1_MULTIPROCESSING'] = '0'
         worker_flag = '--rollout-worker' if fixture is not None else '--gpu-worker'
@@ -847,7 +905,7 @@ def gpu_test():
             worker_flag = '--grad-overlap-worker'
         if '--optimizer-async' in sys.argv and fixture is None:
             worker_flag = '--optimizer-async-worker'
-        extra_flags = [flag for flag in ('--mopd', '--optimizer-async') if flag in sys.argv]
+        extra_flags = [flag for flag in ('--mopd', '--optimizer-async', '--gpu-reduce') if flag in sys.argv]
         process = subprocess.Popen([sys.executable, '-m', 'torch.distributed.run', '--standalone',
                                     '--nproc_per_node=4', __file__, worker_flag, *extra_flags], env=env,
                                    start_new_session=True)

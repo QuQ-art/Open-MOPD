@@ -392,6 +392,7 @@ multi_gpu:
   # Currently only replicated_dp is implemented; other modes fail preflight.
   mode: replicated_dp
 
+  # Shared CPU state supports cpu_reduce or gpu_reduce. Separate state uses auto_all_reduce.
   gradient_sync: cpu_reduce
 
   # shared: one optimizer owner; separate: state per rank. No interprocess pointer aliasing.

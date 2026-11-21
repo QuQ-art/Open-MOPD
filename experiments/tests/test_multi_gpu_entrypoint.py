@@ -54,6 +54,19 @@ class MultiGPUEntrypointTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(message, result.stderr)
 
+    def test_gpu_reduce_retains_shared_async_optimizer_and_teacher_prefetch(self):
+        env = dict(OPENMOPD_N_GPUS_PER_NODE='4', MULTI_GPU_GRADIENT_SYNC='gpu_reduce',
+                   MULTI_GPU_OPTIMIZER_ASYNC='true', SHARE_STUDENT_WEIGHTS='true',
+                   TEACHER_LAYER_PIPELINE='true', TEACHER_LAYER_PIPELINE_MODE='prefetch')
+        result = self.launch(**env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for option in ('multi_gpu.gradient_sync=gpu_reduce', 'multi_gpu.cpu_state_mode=shared',
+                       'multi_gpu.optimizer_async=true', 'share_weights=true', 'teacher_layer_pipeline_mode=prefetch'):
+            self.assertIn(option, result.stdout)
+        result = self.launch('actor_rollout_ref.rollout.multi_gpu.cpu_state_mode=separate', **env)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('requires gradient_sync=auto_all_reduce', result.stderr)
+
     def test_topology_override_selects_multi_defaults(self):
         result = self.launch('trainer.n_gpus_per_node=2')
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -37,9 +37,12 @@ def validate_multi_gpu(get):
             "only mode=replicated_dp is implemented; sharded_dp/pipeline_parallel are unsupported")
     state_mode = get(multi + "cpu_state_mode", "shared")
     require(state_mode in ("shared", "separate"), "cpu_state_mode must be shared or separate")
-    expected_sync = "cpu_reduce" if state_mode == "shared" else "auto_all_reduce"
-    require(get(multi + "gradient_sync", expected_sync) == expected_sync,
-            f"cpu_state_mode={state_mode} requires gradient_sync={expected_sync}")
+    if state_mode == "shared":
+        require(get(multi + "gradient_sync", "cpu_reduce") in ("cpu_reduce", "gpu_reduce"),
+                "cpu_state_mode=shared requires gradient_sync=cpu_reduce or gpu_reduce")
+    else:
+        require(get(multi + "gradient_sync", "auto_all_reduce") == "auto_all_reduce",
+                "cpu_state_mode=separate requires gradient_sync=auto_all_reduce")
     require(get("data.token_batching.enabled", False) is False,
             "data.token_batching.enabled must be false (single-GPU slot pipeline only)")
     if get(multi + "cpu_state_mode", "shared") == "shared":

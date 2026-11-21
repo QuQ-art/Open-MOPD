@@ -817,9 +817,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 # Activation-offload checkpointing uses reentrant backward. A
                 # leaf can receive another contribution after its first hook.
                 reentrant_checkpoint = enable_activation_offload and enable_gradient_checkpointing
-                grad_overlap_model = None if reentrant_checkpoint else actor_module_fsdp
+                cpu_reduce = self.config.rollout.multi_gpu.get("gradient_sync", "cpu_reduce") == "cpu_reduce"
+                reduction_model = None if reentrant_checkpoint and cpu_reduce else actor_module_fsdp
                 actor_optimizer = build_multi_gpu_optimizer(
-                    actor_optimizer, self.config.rollout.multi_gpu, fsdp_model=grad_overlap_model
+                    actor_optimizer, self.config.rollout.multi_gpu, fsdp_model=reduction_model
                 )
             elif self._uses_cpu_adam():
                 from verl.utils.cpu_adam_pipeline import CPUAdamPipeline
@@ -1386,7 +1387,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 metrics["multi_gpu/optimizer_step_max"] = max(steps)
                 metrics["multi_gpu/published_version"] = self.actor_optimizer.publisher.version
                 reduce_metrics = getattr(self.actor_optimizer, "last_reduce_metrics", {})
-                metrics.update({f"cpu_reduce/{key}": value for key, value in reduce_metrics.items()})
+                gradient_sync = self.actor_optimizer.gradient_sync
+                metrics.update({f"{gradient_sync}/{key}": value for key, value in reduce_metrics.items()})
                 version_metrics = {}
                 if async_learner_version is not None:
                     version_metrics = {
@@ -1411,6 +1413,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     folder = Path(profile_dir)
                     folder.mkdir(parents=True, exist_ok=True)
                     record = dict(rank=self.rank, version=self.actor_optimizer.publisher.version,
+                                  gradient_sync=gradient_sync,
                                   reduce_mode=self.actor_optimizer.reduce_mode,
                                   update_policy_s=timer.last, reduce=reduce_metrics,
                                   optimizer_step_min=min(steps), optimizer_step_max=max(steps),

@@ -212,6 +212,28 @@ updates, and collective failure handling. The second uses four vLLM engines to
 check that generation can use the old weights while the optimizer runs and that
 validation reads the new weights after publication.
 
+### Compare GPU and CPU gradient reduction
+
+Set `MULTI_GPU_GRADIENT_SYNC=gpu_reduce` with `r2.sh` and keep
+`MULTI_GPU_CPU_STATE_MODE=shared`. The default is `cpu_reduce`.
+GPU reduction uses the FSDP NO_SHARD all-reduce averaging hook in FP32.
+Only the optimizer owner copies the result to the shared CPU gradient buffers.
+Both modes use the same CPU clipping, AdamW, weight publication and policy versions.
+
+Run these four-rank checks with the training environment's Python.
+
+```bash
+python training/verl/tests/multi_gpu/test_shared_cpu_state.py --gpu --gpu-reduce
+python training/verl/tests/multi_gpu/test_shared_cpu_state.py --gpu --gpu-reduce --rollout --optimizer-async
+```
+
+Forward `OPENMOPD_GRAD_TIMING=1` through the Ray runtime environment to record
+backward wall time and CUDA stream intervals. The GPU all-reduce timer includes
+FSDP's normalization, and owner D2H is measured on the same stream.
+These intervals can overlap with backward. Use step wall time for throughput.
+The existing `OPENMOPD_UPDATE_PROFILE_DIR` records per-rank phase counters and
+owner CPU AdamW time in JSONL.
+
 ### Sequential Teacher GPU slots
 
 Enable `actor_rollout_ref.rollout.teacher_layer_pipeline=true` (or

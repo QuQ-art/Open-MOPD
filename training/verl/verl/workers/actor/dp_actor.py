@@ -20,7 +20,7 @@ Single Process Actor
 import logging
 import math
 import os
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from typing import Callable
 
 import torch
@@ -904,7 +904,7 @@ class DataParallelPPOActor(BasePPOActor):
 
         with _actor_update_nvtx("grad_clip"):
             if isinstance(self.actor_optimizer, CPUAdamPipeline) or (
-                getattr(self.actor_optimizer, "gradient_sync", None) == "cpu_reduce"
+                getattr(self.actor_optimizer, "gradient_sync", None) in ("cpu_reduce", "gpu_reduce")
             ):
                 grad_norm = self.actor_optimizer.clip_grad_norm_(self.config.grad_clip)
             elif isinstance(self.actor_module, FSDP):
@@ -1160,20 +1160,17 @@ class DataParallelPPOActor(BasePPOActor):
                     # also remains finite. The gradient mean (FSDP or CPU) cancels world_size.
                     token_mean_scales = torch.distributed.get_world_size(group) / counts.clamp_min(1)
 
-                from contextlib import nullcontext
+                gradient_sync = getattr(self.actor_optimizer, "gradient_sync", None)
+                cpu_reduce = gradient_sync == "cpu_reduce"
+                gpu_accumulation = gradient_sync == "gpu_reduce" and len(micro_batches) > 1
+                measure_backward = getattr(self.actor_optimizer, "measure_gradient_timing", False)
 
-                cpu_reduce = (
-                    getattr(self.actor_optimizer, "gradient_sync", None)
-                    == "cpu_reduce"
-                )
-
-                sync_ctx = (
-                    self.actor_module.no_sync()
-                    if cpu_reduce else nullcontext()
-                )
-
-                with sync_ctx:
+                with ExitStack() as sync_ctx:
+                    if cpu_reduce or gpu_accumulation:
+                        sync_ctx.enter_context(self.actor_module.no_sync())
                     for micro_index, micro_batch in enumerate(micro_batches):
+                        if gpu_accumulation and micro_index == len(micro_batches) - 1:
+                            sync_ctx.close()
                         micro_batch = micro_batch.to(get_device_id())
                         micro_batch_metrics = {}
                         model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
@@ -1379,7 +1376,8 @@ class DataParallelPPOActor(BasePPOActor):
                                 loss = policy_loss * loss_scale_factor
                         final_backward = cpu_reduce and micro_index == len(micro_batches) - 1
                         transport = self.actor_optimizer.final_backward() if final_backward else nullcontext()
-                        with _actor_update_nvtx("backward"), transport:
+                        timing = self.actor_optimizer.time_backward() if measure_backward else nullcontext()
+                        with _actor_update_nvtx("backward"), transport, timing:
                             loss.backward()
 
                         micro_batch_metrics["actor/pg_loss"] = pg_loss.detach().item() * loss_scale_factor
