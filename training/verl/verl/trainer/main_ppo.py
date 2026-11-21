@@ -16,8 +16,10 @@ Note that we don't combine the main with ray_trainer as ray_trainer is used by o
 """
 
 import copy
+import logging
 import os
 import socket
+from contextlib import suppress
 
 import hydra
 import ray
@@ -367,7 +369,24 @@ class TaskRunner:
         # still running so its teardown cannot race the DataLoader destructor.
         with managed_dataloaders(trainer, "train_dataloader", "val_dataloader"):
             trainer.init_workers()
-            trainer.fit()
+            try:
+                trainer.fit()
+            except BaseException:
+                if trainer.multi_gpu_optimizer_async:
+                    workers = trainer.actor_rollout_wg
+                    try:
+                        refs = workers.abort_pipeline()
+                        _, pending = ray.wait(refs, num_returns=len(refs), timeout=30)
+                        if not pending:
+                            ray.get(refs)
+                    except Exception:
+                        logging.exception("Could not drain all shared CPU optimizer workers")
+                    # A worker could already be stuck in an unrelated
+                    # collective. Never enter a publication collective here.
+                    for worker in workers.workers:
+                        with suppress(Exception):
+                            ray.kill(worker, no_restart=True)
+                raise
 
 
 def create_rl_dataset(data_paths, data_config, tokenizer, processor, is_train=True, max_samples: int = -1):

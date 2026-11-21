@@ -159,22 +159,58 @@ The mode can also be set via `OPENMOPD_CPU_REDUCE_MODE` on all ranks; the defaul
 - `double_buffer` uses two private pinned staging buffers and two shared workspaces, with blocking D2H transfers.
 - `async` overlaps D2H of the next chunk with the owner's CPU reduction of the current chunk using a dedicated CUDA stream.
 
+With `async` on the shared-state FSDP1 actor, gradient transfers start during the last microbatch's backward pass.
+Each FSDP AccumulateGrad hook signals that its layer's accumulated gradient is ready on the CUDA stream.
+Layers skipped by the last microbatch are submitted after backward so gradients accumulated earlier are still included.
+The same two pinned buffers and shared workspaces are reused. A separate CPU process group orders workspace publication and reduction.
+Activation offload with reentrant checkpointing uses the post-backward path.
+Set `OPENMOPD_GRAD_D2H_OVERLAP=0` on all ranks for the previous post-backward async path.
+
 The CPU waits for the D2H completion event before reading the staging buffer and copying the valid region into the current shared workspace.
 A ready barrier ensures all ranks have published their data, while a consumed barrier prevents slot reuse until the owner finishes reduction.
-Global gradient norm computation, clipping, and AdamW updates occur after all chunks have been reduced. The backward path 
-and weight publication without GPU parameter broadcasts remain unchanged.
+Global gradient norm computation, clipping, and AdamW updates occur after all chunks have been reduced.
+
+Run `python training/verl/tests/multi_gpu/test_shared_cpu_state.py --gpu --grad-overlap` for the four-rank BF16 regression.
+It checks two-microbatch accumulation, a layer used only in the first microbatch, D2H completion during backward,
+CPU gradient/AdamW parity, and recovery after a rank discards its backward.
 
 With 256 MiB per rank, shared workspace usage increases from 1 GiB to 2 GiB, with an additional 2 GiB of pinned staging buffers across four ranks.
 The full reduced-gradient buffer remains unchanged, and temporary buffers are excluded from checkpoints.
 
-`last_reduce_metrics` records D2H time, completion wait time, staging-to-shared memory copy time, owner reduction time, barrier time, 
-total transport time, and total time including gradient norm computation and clipping. Overlapping stage times should not be summed directly.
+`last_reduce_metrics` records D2H time, completion wait time, staging-to-shared memory copy time, owner reduction time, barrier time,
+and total time including gradient norm computation and clipping. With backward overlap, `transport_reduce_s` is the exposed
+post-backward wait and `backward_ready_layers` counts layers captured by the backward hook.
 
 Run `experiments/run_cpu_reduce_async.py --output /mnt/sda1/zst/RONDO/experiments/<run>` to wait until all four GPUs have been idle for 60 seconds, 
 validate the three modes, and run a paired performance benchmark using the production Student parameter count.
 
 `experiments/summarize_cpu_reduce_async.py <run>` generates the report. This microbenchmark excludes rollout, backward, 
 and AdamW updates and does not replace end-to-end training throughput validation.
+
+### Async shared CPU optimizer
+
+Set `MULTI_GPU_OPTIMIZER_ASYNC=true` with `r2.sh` to enable
+`actor_rollout_ref.rollout.multi_gpu.optimizer_async`. The default is synchronous
+AdamW. Async updates require shared CPU state and MT-OPD with `only_stu`,
+`token_reward_direct`, and one optimizer update per rollout batch.
+
+An update retains the fully reduced, clipped FP32 gradients and the optimizer
+options for that batch. Only the owner starts AdamW at the next vLLM generation.
+Student rollout and scoring use the same published GPU policy. At learner entry,
+all ranks wait for the owner and publish the new policy before starting any
+forward or backward. The learner is at most one version ahead of scoring and
+refreshes the OPD signal on the cached teacher support when they differ.
+Checkpoint, validation and final training boundaries publish any pending update.
+
+```bash
+python training/verl/tests/multi_gpu/test_shared_cpu_state.py --gpu --optimizer-async
+python training/verl/tests/multi_gpu/test_shared_cpu_state.py --gpu --rollout --optimizer-async
+```
+
+The first test checks bitwise gradient, AdamW, and parameter parity, owner-only
+updates, and collective failure handling. The second uses four vLLM engines to
+check that generation can use the old weights while the optimizer runs and that
+validation reads the new weights after publication.
 
 ### Sequential Teacher GPU slots
 

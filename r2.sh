@@ -18,7 +18,7 @@ while (($# > 0)); do
             printf 'USE_CU13=false; true prefers the CUDA 13 toolkit bundled with the selected Python environment.\n'
             printf 'Environment: PYTHONNOUSERSITE=1; VLLM_USE_V2_MODEL_RUNNER defaults to 0.\n'
             printf 'Multi-GPU disables single-GPU overlap, shared actor/vLLM weights, CPUAdam slots, and token batching by default.\n'
-            printf 'Multi-GPU: OPENMOPD_N_GPUS_PER_NODE=2 auto-enables replicated_dp; MULTI_GPU_CPU_STATE_MODE=shared|separate, MULTI_GPU_OPTIMIZER_OWNER_RANK=0.\n'
+            printf 'Multi-GPU: OPENMOPD_N_GPUS_PER_NODE=2 auto-enables replicated_dp; MULTI_GPU_CPU_STATE_MODE=shared|separate, MULTI_GPU_OPTIMIZER_OWNER_RANK=0, MULTI_GPU_OPTIMIZER_ASYNC=false.\n'
             printf 'CPUAdam: CPU_ADAM_ENABLED=false, CPU_ADAM_ASYNC=null (true/false/null).\n'
             printf 'Gradients/backend: PIPELINE_FP32_GRADIENTS=false, PIPELINE_OPTIMIZER_BACKEND=cpu (cpu/cuda).\n'
             printf 'TEACHER_PARAM_OFFLOAD=true applies to all three teachers; use Hydra overrides per teacher.\n'
@@ -228,6 +228,7 @@ cmd=("${python_bin}" -m verl.trainer.main_ppo
   actor_rollout_ref.rollout.multi_gpu.optimizer_owner_rank="${MULTI_GPU_OPTIMIZER_OWNER_RANK}"
   actor_rollout_ref.rollout.multi_gpu.gradient_sync="${MULTI_GPU_GRADIENT_SYNC:-cpu_reduce}"
   actor_rollout_ref.rollout.multi_gpu.synchronous_update=true
+  actor_rollout_ref.rollout.multi_gpu.optimizer_async="${MULTI_GPU_OPTIMIZER_ASYNC:-false}"
   actor_rollout_ref.rollout.multi_gpu.verify_policy_version=true
   actor_rollout_ref.rollout.name=vllm
   actor_rollout_ref.rollout.share_weights="${SHARE_STUDENT_WEIGHTS}"

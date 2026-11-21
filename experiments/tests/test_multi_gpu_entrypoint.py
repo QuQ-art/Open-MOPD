@@ -32,8 +32,27 @@ class MultiGPUEntrypointTests(unittest.TestCase):
             result = self.launch(OPENMOPD_N_GPUS_PER_NODE=count)
             self.assertEqual(result.returncode, 0, result.stderr)
             for option in ('multi_gpu.enable=true', 'multi_gpu.gradient_sync=cpu_reduce', 'share_weights=false',
-                           'student_teacher_pipeline=false', 'pipeline_overlap=false'):
+                           'student_teacher_pipeline=false', 'pipeline_overlap=false', 'multi_gpu.optimizer_async=false'):
                 self.assertIn(option, result.stdout)
+
+    def test_async_optimizer_requires_shared_mt_opd_with_one_update(self):
+        env = dict(OPENMOPD_N_GPUS_PER_NODE='4', MULTI_GPU_OPTIMIZER_ASYNC='true')
+        result = self.launch(**env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('multi_gpu.optimizer_async=true', result.stdout)
+        for option, message in (
+            ('actor_rollout_ref.rollout.multi_gpu.cpu_state_mode=separate', 'requires shared CPU state'),
+            ('actor_rollout_ref.actor.ppo_epochs=2', 'requires one optimizer mini-batch'),
+            ('+actor_rollout_ref.rollout.top_k_strategy=union', 'requires MT-OPD'),
+            ('actor_rollout_ref.rollout.multi_gpu.verify_policy_version=false', 'requires version verification'),
+        ):
+            with self.subTest(override=option):
+                overrides = [option]
+                if option.endswith('=separate'):
+                    overrides.append('actor_rollout_ref.rollout.multi_gpu.gradient_sync=auto_all_reduce')
+                result = self.launch(*overrides, **env)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(message, result.stderr)
 
     def test_topology_override_selects_multi_defaults(self):
         result = self.launch('trainer.n_gpus_per_node=2')

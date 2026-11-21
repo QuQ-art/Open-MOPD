@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Synchronous replicated-DP components; independent of single-GPU pipelines.
+"""Replicated-DP components; independent of single-GPU pipelines.
 
 Shared mode uses named CPU mappings and an authoritative optimizer writer.
 Shared mode reduces gradients on CPU; separate mode retains FSDP reduction.
@@ -107,14 +107,15 @@ class MultiGPUOptimizer(torch.optim.Optimizer):
                 current.update({key: value for key, value in saved.items() if key != "params"})
 
 
-def build_multi_gpu_optimizer(optimizer, config):
+def build_multi_gpu_optimizer(optimizer, config, *, fsdp_model=None):
     store = MultiGPUStateStore(config.get("cpu_state_mode", "shared"), config.get("optimizer_owner_rank", 0))
     publisher = MultiGPUWeightPublisher(store.owner_rank, config.get("verify_policy_version", True))
     if config.get("cpu_state_mode", "shared") == "shared":
         from .shared_adam import SharedCPUAdamW
         if type(optimizer).__name__ not in ("AdamW", "BF16StochasticAdamW"):
             raise ValueError("shared CPU state requires AdamW or BF16StochasticAdamW")
-        return SharedCPUAdamW(optimizer, store.owner_rank, publisher)
+        return SharedCPUAdamW(optimizer, store.owner_rank, publisher, fsdp_model=fsdp_model,
+                              async_update=config.get("optimizer_async", False))
     return MultiGPUOptimizer(optimizer, store, publisher)
 
 from .cpu_state_store import CPUStateStore

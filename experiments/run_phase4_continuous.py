@@ -17,12 +17,14 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--output')
 parser.add_argument('--label', default='train4096')
 parser.add_argument('--phase', choices=['train', 'resume'], default='train')
+parser.add_argument('--total-steps', type=int, help='override the final global training step')
 parser.add_argument('--checkpoint-label', default='train4096')
 parser.add_argument('--resume-from')
-parser.add_argument('--kv-mib', type=int, default=4096)
+parser.add_argument('--kv-mib', type=int, help='KV cache in MiB (default: 1024 for CUDA Graph, 4096 for eager)')
 parser.add_argument('--remove-padding', action='store_true')
 parser.add_argument('--entropy-chunk-size', type=int, default=0)
 parser.add_argument('--gpu-memory-utilization', type=float, default=0.5)
+parser.add_argument('--eager', action='store_true', help='use eager vLLM for comparison with the default CUDA Graph rollout')
 parser.add_argument('--share-weights', action='store_true')
 parser.add_argument('--teacher-slots', action='store_true')
 parser.add_argument('--teacher-mode', choices=['sequential', 'prefetch'], default='sequential')
@@ -38,11 +40,17 @@ parser.add_argument('--external-gpu-policy', choices=['continue', 'interrupt'],
                     default=os.environ.get('OPENMOPD_EXTERNAL_GPU_POLICY', 'continue'),
                     help='continue and record external GPU use, or interrupt this experiment')
 parser.add_argument('--reduce-mode', choices=['serial', 'double_buffer', 'async'])
+parser.add_argument('--optimizer-async', action='store_true')
+parser.add_argument('--seed', type=int)
 parser.add_argument('--grad-norm-audit', action='store_true')
 parser.add_argument('--grad-norm-mode', choices=['fp32', 'fp64'])
 args = parser.parse_args()
+if args.kv_mib is None:
+    args.kv_mib = 4096 if args.eager else 1024
 if args.idle_seconds < 60:
     parser.error('--idle-seconds must be at least 60')
+if args.total_steps is not None and args.total_steps < 1:
+    parser.error('--total-steps must be positive')
 if args.teacher_replay_with_student and not args.teacher_replay_dir:
     parser.error('--teacher-replay-with-student requires --teacher-replay-dir')
 repo = Path(__file__).resolve().parents[1]
@@ -61,11 +69,12 @@ ray_link = Path('/tmp') / f'p4c_{os.getpid()}'
 ray_link.symlink_to(ray_dir, target_is_directory=True)
 checkpoint = root / 'checkpoints' / args.checkpoint_label
 metrics_path = root / f'reports/{label}.jsonl'
+total_steps = args.total_steps or (3 if args.phase == 'train' else 5)
 env = dict(os.environ, OPENMOPD_PYTHON='/home/zst/miniconda3/envs/open_mopd/bin/python',
     OPENMOPD_MODEL_ROOT='/home/xxf/Distill/models', OPENMOPD_N_GPUS_PER_NODE='4',
-    OPENMOPD_TRAIN_BATCH_SIZE='4', OPENMOPD_NUM_STEPS='3' if args.phase == 'train' else '5',
+    OPENMOPD_TRAIN_BATCH_SIZE='4', OPENMOPD_NUM_STEPS=str(total_steps),
     OPENMOPD_KV_CACHE_MB=str(args.kv_mib), OPENMOPD_MAX_NUM_SEQS='1',
-    OPENMOPD_VAL_BEFORE_TRAIN='false', ENFORCE_EAGER='true', STEP_MEMORY_ENABLED='false',
+    OPENMOPD_VAL_BEFORE_TRAIN='false', ENFORCE_EAGER='true' if args.eager else 'false', STEP_MEMORY_ENABLED='false',
     CUDA_VISIBLE_DEVICES='0,1,2,3', VERL_FILE_LOGGER_PATH=str(metrics_path),
     HYDRA_FULL_ERROR='1', OMP_NUM_THREADS='8', TOKENIZERS_PARALLELISM='false', RAY_DEDUP_LOGS='0')
 overrides = ['+ray_kwargs.ray_init._temp_dir=' + str(ray_link),
@@ -131,6 +140,10 @@ if args.nsys:
 if args.reduce_mode:
     env['OPENMOPD_CPU_REDUCE_MODE'] = args.reduce_mode
     overrides += ['+ray_kwargs.ray_init.runtime_env.env_vars.OPENMOPD_CPU_REDUCE_MODE=' + args.reduce_mode]
+if args.optimizer_async:
+    overrides += ['actor_rollout_ref.rollout.multi_gpu.optimizer_async=true']
+if args.seed is not None:
+    overrides += ['data.seed=' + str(args.seed)]
 if args.grad_norm_audit:
     overrides += ["+ray_kwargs.ray_init.runtime_env.env_vars.OPENMOPD_GRAD_NORM_AUDIT='1'"]
 if args.grad_norm_mode:

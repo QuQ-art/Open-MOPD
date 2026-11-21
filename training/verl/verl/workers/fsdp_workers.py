@@ -302,6 +302,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # build device mesh for FSDP
         world_size = torch.distributed.get_world_size()
         self._multi_gpu = self.config.rollout.get("multi_gpu", {}).get("enable", False)
+        self._multi_gpu_async_adam = self._multi_gpu and self.config.rollout.multi_gpu.get("optimizer_async", False)
         memory_limit_gb = self.config.rollout.get("gpu_memory_limit_gb")
         if memory_limit_gb is not None:
             if (world_size != 1 and not self._multi_gpu) or device_name != "cuda":
@@ -813,7 +814,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             if self._multi_gpu:
                 from verl.workers.multi_gpu import build_multi_gpu_optimizer
 
-                actor_optimizer = build_multi_gpu_optimizer(actor_optimizer, self.config.rollout.multi_gpu)
+                # Activation-offload checkpointing uses reentrant backward. A
+                # leaf can receive another contribution after its first hook.
+                reentrant_checkpoint = enable_activation_offload and enable_gradient_checkpointing
+                grad_overlap_model = None if reentrant_checkpoint else actor_module_fsdp
+                actor_optimizer = build_multi_gpu_optimizer(
+                    actor_optimizer, self.config.rollout.multi_gpu, fsdp_model=grad_overlap_model
+                )
             elif self._uses_cpu_adam():
                 from verl.utils.cpu_adam_pipeline import CPUAdamPipeline
 
@@ -1161,7 +1168,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 log_gpu_memory_usage("After offload actor optimizer during init", logger=logger)
 
         if self._is_actor:
-            if self._synchronous_cpu_adam():
+            if self._synchronous_cpu_adam() or self._multi_gpu_async_adam:
                 # Use the same OPD objective with and without student/teacher slots.
                 with open_dict(self.config.actor):
                     self.config.actor.opd_refresh_advantage = True
@@ -1170,11 +1177,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 config=actor_cfg, actor_module=self.actor_module_fsdp, actor_optimizer=self.actor_optimizer,
                 global_token_mean=self._multi_gpu,
             )
-            if self._synchronous_cpu_adam():
+            if self._synchronous_cpu_adam() or self._multi_gpu_async_adam:
                 self.actor._opd_reward_weight_mode = self.config.rollout.get("reward_weight_mode", "student_p")
 
         if self._is_rollout:
             self._build_rollout(trust_remote_code=self.config.model.get("trust_remote_code", False))
+            if self._is_actor and self._multi_gpu_async_adam:
+                self.rollout.pipeline_start_optimizer = self.actor_optimizer.start
 
         if self._is_ref:
             ref_model_path = self.config.model.path
@@ -1334,6 +1343,20 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     def update_actor(self, data: DataProto):
         assert self._is_actor
         sync_version = None
+        async_learner_version = None
+        if self._multi_gpu_async_adam:
+            scoring_version = self.actor_optimizer.version
+            # All scoring RPCs have returned. Every rank joins here before any
+            # learner forward can read the new GPU policy.
+            with _openmopd_nvtx("cpu::optimizer_publish"):
+                async_learner_version = self.actor_optimizer.publish()
+            rollout_version = data.meta_info.get("rollout_policy_version")
+            policy_lag = async_learner_version - scoring_version
+            if rollout_version != scoring_version or data.meta_info.get("scoring_policy_version") != scoring_version:
+                raise RuntimeError("rollout and scoring must use the same published policy")
+            if policy_lag not in (0, 1):
+                raise RuntimeError(f"shared CPU AdamW policy lag is {policy_lag}; expected zero or one")
+            data.meta_info.update(opd_pipeline=bool(policy_lag), learner_policy_version=async_learner_version)
         if self._synchronous_cpu_adam():
             pipeline = getattr(self, "_scoring_layer_pipeline", None)
             if pipeline is not None:
@@ -1364,6 +1387,21 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 metrics["multi_gpu/published_version"] = self.actor_optimizer.publisher.version
                 reduce_metrics = getattr(self.actor_optimizer, "last_reduce_metrics", {})
                 metrics.update({f"cpu_reduce/{key}": value for key, value in reduce_metrics.items()})
+                version_metrics = {}
+                if async_learner_version is not None:
+                    version_metrics = {
+                        "pipeline/rollout_version": rollout_version,
+                        "pipeline/scoring_version": scoring_version,
+                        "pipeline/learner_version": async_learner_version,
+                        "pipeline/published_version": self.actor_optimizer.version,
+                        "pipeline/policy_lag": policy_lag,
+                        "pipeline/update_pending": int(self.actor_optimizer.update_pending),
+                    }
+                    metrics.update(version_metrics)
+                    if policy_lag:
+                        metrics["pipeline/publish_wait_seconds"] = self.actor_optimizer.last_update_metrics[
+                            "publish_wait_s"
+                        ]
                 pipeline = getattr(self, "_scoring_layer_pipeline", None)
                 profile_dir = os.environ.get("OPENMOPD_UPDATE_PROFILE_DIR")
                 if profile_dir:
@@ -1374,7 +1412,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     folder.mkdir(parents=True, exist_ok=True)
                     record = dict(rank=self.rank, version=self.actor_optimizer.publisher.version,
                                   reduce_mode=self.actor_optimizer.reduce_mode,
-                                  update_policy_s=timer.last, reduce=reduce_metrics)
+                                  update_policy_s=timer.last, reduce=reduce_metrics,
+                                  optimizer_step_min=min(steps), optimizer_step_max=max(steps),
+                                  optimizer=(self.actor_optimizer.last_update_metrics
+                                             if async_learner_version is None or policy_lag else {}),
+                                  policy=version_metrics)
                     audit = getattr(self.actor_optimizer, "last_grad_norm_audit", None)
                     if audit is not None:
                         names = {id(param): name for name, param in self.actor_module_fsdp.named_parameters()}
@@ -1528,6 +1570,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     def _compute_log_prob(self, data: DataProto, teacher_forward_callback=None):
         score_version = self._assert_published_policy(data) if self._synchronous_cpu_adam() else None
+        if self._multi_gpu_async_adam and not data.meta_info.get("_openmopd_teacher_profile_replay", False):
+            score_version = self.actor_optimizer.version
+            if data.meta_info.get("rollout_policy_version") != score_version:
+                raise RuntimeError("student log-prob must score the rollout's published policy")
         # when is_lora is True, we use the actor without lora applied to calculate the log_prob
         # which is mostly used for ref log_prob calculation
         assert self._is_actor
@@ -1932,11 +1978,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def flush_pipeline(self):
+        if self._is_actor and self._multi_gpu_async_adam:
+            with _openmopd_nvtx("cpu::optimizer_publish"):
+                return self.actor_optimizer.flush()
         if self._is_actor and self._uses_cpu_adam():
             pipeline = getattr(self, "_scoring_layer_pipeline", None)
             if pipeline is not None:
                 pipeline.wait_for_student()
             self.actor_optimizer.flush()
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
+    def abort_pipeline(self):
+        if self._is_actor and self._multi_gpu_async_adam:
+            self.actor_optimizer.abort()
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def load_checkpoint(self, local_path, remote_path=None, del_local_after_load=False):
@@ -1944,6 +1998,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             f"Checkpoint loading is only supported for Actor or standalone Rollout Workers, but got "
             f"{self._is_actor} and {self._is_rollout}"
         )
+        if self._is_actor and self._multi_gpu_async_adam:
+            self.flush_pipeline()
 
         # No checkpoint to load, just offload the model and optimizer to CPU
         if local_path is None:

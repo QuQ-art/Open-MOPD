@@ -400,8 +400,11 @@ multi_gpu:
   # The rank of the GPU that will own the optimizer.
   optimizer_owner_rank: 0
 
-  # Whether to perform synchronous updates across GPUs. When enabled, all GPUs will synchronize their updates before proceeding to the next step.
+  # All ranks synchronize GPU policy publication.
   synchronous_update: true
+
+  # Let the shared CPU optimizer owner update while the next rollout scores the old policy.
+  optimizer_async: false
 
   # Whether to verify the policy version during rollout. When enabled, the rollout will check that the policy version matches the expected student version before proceeding.
   verify_policy_version: true

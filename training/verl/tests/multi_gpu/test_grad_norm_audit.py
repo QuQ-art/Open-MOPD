@@ -65,24 +65,16 @@ class NormAuditTests(unittest.TestCase):
     def _check_update(self, mode):
         torch.manual_seed(41)
         source = torch.nn.Parameter(torch.randn(1003))
-        master = torch.nn.Parameter(source.detach().clone(), requires_grad=False)
         reference = torch.nn.Parameter(source.detach().clone())
         grad = torch.randn_like(source) * 3
         source.grad = grad.clone()
         reference.grad = grad.clone()
-        # Transport is tested by the four-rank suite; inject its reduced buffer here.
-        optimizer = SharedCPUAdamW.__new__(SharedCPUAdamW)
-        optimizer.pairs = [(source, master, source.detach().clone())]
-        optimizer.grad_buffers = [(torch.zeros(1, dtype=torch.bool), grad.clone())]
-        optimizer.owner_rank = 0
-        optimizer.reduce_mode = 'serial'
-        optimizer.chunks = []
-        optimizer.norm_audit = True
-        optimizer.norm_mode = mode
-        optimizer.publisher = SimpleNamespace(version=3, publish=Mock())
-        optimizer.grad_norm = torch.zeros(())
-        optimizer.cpu_optimizer = torch.optim.AdamW([master], lr=.01, foreach=False)
-        optimizer.param_groups = optimizer.cpu_optimizer.param_groups
+
+        def allocate(store, component, name, shape, dtype, *, source=None, owner_rank=0):
+            if source is None:
+                return torch.zeros(shape, dtype=dtype)
+            return source.detach().to(dtype, copy=True)
+
         expected_optimizer = torch.optim.AdamW([reference], lr=.01, foreach=False)
         if mode == 'fp32':
             expected_norm = torch.nn.utils.clip_grad_norm_([reference], .1)
@@ -91,7 +83,23 @@ class NormAuditTests(unittest.TestCase):
             coefficient = (.1 / (reference_norm64 + 1e-6)).clamp(max=1)
             reference.grad = (grad.double() * coefficient).float()
             expected_norm = reference_norm64.float()
-        with patch('torch.distributed.get_rank', return_value=0), patch('torch.distributed.barrier'):
+        module = 'verl.workers.multi_gpu.shared_adam'
+        with (
+            patch.dict(os.environ, OPENMOPD_GRAD_NORM_AUDIT='1', OPENMOPD_GRAD_NORM_MODE=mode),
+            patch(f'{module}.CPUStateStore.from_environment'),
+            patch(f'{module}.distributed_tensor', side_effect=allocate),
+            patch('torch.distributed.get_rank', return_value=0),
+            patch('torch.distributed.get_world_size', return_value=1),
+            patch('torch.distributed.barrier'),
+            patch('torch.distributed.all_reduce'),
+        ):
+            publisher = SimpleNamespace(version=3, publish=Mock())
+            optimizer = SharedCPUAdamW(torch.optim.AdamW([source], lr=.01), 0, publisher,
+                                       chunk_bytes=4096, reduce_mode='serial')
+            # Transport is tested by the four-rank suite; inject its reduced buffer here.
+            optimizer.chunks.clear()
+            optimizer.grad_buffers[0][1].copy_(grad)
+            _, master, _ = optimizer.pairs[0]
             actual_norm = optimizer.clip_grad_norm_(.1)
             if mode == 'fp32':
                 self.assertTrue(torch.equal(master.grad, reference.grad))

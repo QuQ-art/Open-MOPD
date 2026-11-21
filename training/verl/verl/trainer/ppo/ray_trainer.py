@@ -646,6 +646,9 @@ class RayPPOTrainer:
         self.use_mt_opd = self.reward_mode == "mt_opd"
         self.teacher_forward_overlap = self.config.actor_rollout_ref.rollout.get("teacher_forward_overlap", False)
         self.student_teacher_pipeline = self.config.actor_rollout_ref.rollout.get("student_teacher_pipeline", False)
+        self.multi_gpu_optimizer_async = self.config.actor_rollout_ref.rollout.get("multi_gpu", {}).get(
+            "optimizer_async", False
+        )
         if self.student_teacher_pipeline and (
             not self.use_mt_opd or not self.use_rm or not self.teacher_forward_overlap
             or self.config.actor_rollout_ref.rollout.get("top_k_strategy", "only_stu") != "only_stu"
@@ -1183,6 +1186,8 @@ class RayPPOTrainer:
         return gen_batch
 
     def _validate(self):
+        if self.multi_gpu_optimizer_async:
+            self.actor_rollout_wg.flush_pipeline()
         data_source_lst = []
         reward_extra_infos_dict: dict[str, list] = defaultdict(list)
 
@@ -3596,6 +3601,7 @@ class RayPPOTrainer:
                     for key in keys_to_pop:
                         if key == "teacher_on_student_log_probs" and (
                             self.student_teacher_pipeline
+                            or self.multi_gpu_optimizer_async
                             or self.config.actor_rollout_ref.actor.get("opd_refresh_advantage", False)
                         ):
                             continue  # The learner refreshes OPD against its current weights.
@@ -3640,6 +3646,11 @@ class RayPPOTrainer:
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
+
+                    if is_last_step and self.multi_gpu_optimizer_async:
+                        with marked_timer("flush_pipeline", timing_raw):
+                            versions = self.actor_rollout_wg.flush_pipeline()
+                        metrics["pipeline/final_published_version"] = versions[0]
 
                 if is_last_step and self.student_teacher_pipeline:
                     with marked_timer("flush_pipeline", timing_raw):
@@ -3757,3 +3768,5 @@ class RayPPOTrainer:
         if self.token_batching and self.global_steps <= self.total_training_steps:
             self.actor_rollout_wg.flush_pipeline()
             raise ValueError("Configured epochs exhausted before trainer.total_training_steps token batches completed")
+        if self.multi_gpu_optimizer_async:
+            self.actor_rollout_wg.flush_pipeline()

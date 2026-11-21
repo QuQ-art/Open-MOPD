@@ -12,16 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Synchronous multi-rank AdamW with named FP32 masters/moments.
+"""Multi-rank AdamW with named FP32 masters/moments.
 
-Independent of CPUAdamPipeline and its single-GPU subprocess/slot allocation.
-Only the optimizer owner writes; all ranks read after the update barrier.
+The owner updates shared CPU state. Each rank publishes into its own GPU
+weights at a boundary where all readers of the old policy have finished.
 """
 import os
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext, suppress
+from functools import partial
 
 import torch
 import torch.distributed as dist
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
 from .cpu_state_store import CPUStateStore, distributed_tensor
 
@@ -65,8 +69,10 @@ def chunked_fp64_grad_norm(parameters, chunk_elements=1024 * 1024, *, include_fp
 class SharedCPUAdamW(torch.optim.Optimizer):
     _persistent_shared_cpu_state = True
     gradient_sync = "cpu_reduce"
+    _backward_transport = None
 
-    def __init__(self, optimizer, owner_rank, publisher, *, chunk_bytes=256 * 1024**2, reduce_mode=None):
+    def __init__(self, optimizer, owner_rank, publisher, *, chunk_bytes=256 * 1024**2, reduce_mode=None,
+                 fsdp_model=None, async_update=False):
         if type(chunk_bytes) is not int or chunk_bytes <= 0 or chunk_bytes % 4:
             raise ValueError("CPU reduce chunk_bytes must be a positive multiple of four")
         self.reduce_mode = reduce_mode or os.environ.get("OPENMOPD_CPU_REDUCE_MODE", "async")
@@ -81,7 +87,18 @@ class SharedCPUAdamW(torch.optim.Optimizer):
             raise ValueError("SharedCPUAdamW must be constructed before the first update")
         super().__init__(optimizer.param_groups, optimizer.defaults)
         self.owner_rank = owner_rank
+        self._owns_update = dist.get_rank() == owner_rank
         self.publisher = publisher
+        self.async_update = async_update
+        self.update_pending = False
+        self._update_options = None
+        self._update_future = None
+        self._update_error = None
+        self._update_executor = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="cpu-adamw")
+            if async_update and self._owns_update else None
+        )
+        self.last_update_metrics = {}
         self.store = CPUStateStore.from_environment()
         self.pairs = []
         self.grad_buffers = []
@@ -133,22 +150,12 @@ class SharedCPUAdamW(torch.optim.Optimizer):
                 reduced = allocate("gradient/reduced", torch.float32)
                 self.grad_buffers.append((present, reduced))
             groups.append(dict(params=masters, **self._options(group)))
-        # Pack parameters into fixed-capacity chunks; a chunk may cross parameter
-        # boundaries and a large parameter may span multiple chunks.
-        self.chunks = []
-        segments, used = [], 0
-        for index, (param, _, _) in enumerate(self.pairs):
-            offset = 0
-            while offset < param.numel():
-                size = min(param.numel() - offset, self.chunk_elements - used)
-                segments.append((index, offset, used, size))
-                offset += size
-                used += size
-                if used == self.chunk_elements:
-                    self.chunks.append(segments)
-                    segments, used = [], 0
-        if segments:
-            self.chunks.append(segments)
+        self.chunks = list(self._pack_chunks(range(len(self.pairs))))
+        self._backward_layers = []
+        self._backward_chunks = []
+        if (self.reduce_mode == "async" and isinstance(fsdp_model, FSDP)
+                and os.environ.get("OPENMOPD_GRAD_D2H_OVERLAP", "1") == "1"):
+            self._configure_backward_transport(fsdp_model)
         if dist.get_rank() == owner_rank:
             print(f"CPU_REDUCE_WORKSPACE chunk_bytes_per_rank={chunk_bytes} "
                   f"workspace_bytes={sum(w.numel() * 4 for w in self.workspaces)} "
@@ -168,6 +175,124 @@ class SharedCPUAdamW(torch.optim.Optimizer):
     def _options(group):
         return {key: group[key] for key in ("lr", "betas", "eps", "weight_decay") if key in group}
 
+    def _pack_chunks(self, indices):
+        segments, used = [], 0
+        for index in indices:
+            param = self.pairs[index][0]
+            offset = 0
+            while offset < param.numel():
+                size = min(param.numel() - offset, self.chunk_elements - used)
+                segments.append((index, offset, used, size))
+                offset += size
+                used += size
+                if used == self.chunk_elements:
+                    yield segments
+                    segments, used = [], 0
+        if segments:
+            yield segments
+
+    def _configure_backward_transport(self, model):
+        remaining = {id(param): i for i, (param, _, _) in enumerate(self.pairs)}
+        # Agree on a layer order across ranks. Reverse module order usually
+        # follows backward. Keep each chunk within a layer's readiness event.
+        for name, module in reversed(list(model.named_modules())):
+            if not isinstance(module, FSDP) or module._handle is None:
+                continue
+            handle = module._handle
+            if handle.uses_sharded_strategy or handle._offload_params:
+                continue
+            flat = handle.flat_param
+            params = flat._params if handle._use_orig_params else [flat]
+            indices = [remaining.pop(id(param)) for param in params if id(param) in remaining]
+            if indices:
+                self._add_backward_layer(name or "root", module, indices)
+        if self._backward_layers:
+            if remaining:
+                self._add_backward_layer("remaining", None, list(remaining.values()))
+            # These CPU workspace collectives can run concurrently with the
+            # actor's CUDA work and use a separate collective sequence.
+            self._gradient_group = dist.new_group(backend="gloo")
+            self._gradient_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="grad-d2h")
+
+    def _add_backward_layer(self, name, module, indices):
+        layer_index = len(self._backward_layers)
+        self._backward_layers.append((name, module, indices))
+        self._backward_chunks.extend((layer_index, segments) for segments in self._pack_chunks(indices))
+
+    @staticmethod
+    def _reduce_metrics():
+        return dict(d2h_s=0.0, d2h_wait_s=0.0, staging_copy_s=0.0, cpu_reduce_s=0.0, barrier_s=0.0)
+
+    @contextmanager
+    def final_backward(self):
+        """Arm the current FSDP leaf hooks for the final microbatch only."""
+        if not self._backward_layers:
+            yield
+            return
+        if self._backward_transport is not None:
+            raise RuntimeError("previous gradient transport has not been consumed")
+        readiness = [Future() for _ in self._backward_layers]
+        finished = Future()
+        hooks = []
+        try:
+            for (_, module, indices), ready in zip(self._backward_layers, readiness, strict=True):
+                if module is None or module._sync_gradients or module._handle._has_optim_in_backward:
+                    continue
+                state = getattr(module._handle.flat_param, "_post_backward_hook_state", None)
+                if state is not None and len(state) == 2:
+                    # Forward already registered FSDP's AccumulateGrad hook.
+                    # Our hook follows it and sees the restored gradient views.
+                    hooks.append(state[0].register_hook(partial(self._capture_gradients, indices, ready)))
+            self.last_reduce_metrics = self._reduce_metrics()
+            self._backward_transport = self._gradient_executor.submit(self._reduce_during_backward, readiness, finished)
+            succeeded = False
+            try:
+                yield
+                self.last_reduce_metrics["backward_ready_layers"] = sum(ready.done() for ready in readiness)
+                for (_, _, indices), ready in zip(self._backward_layers, readiness, strict=True):
+                    if not ready.done():
+                        # A layer may have accumulated a gradient in an earlier
+                        # microbatch without running in the final one.
+                        self._capture_gradients(indices, ready)
+                succeeded = True
+            finally:
+                if not succeeded:
+                    for (_, _, indices), ready in zip(self._backward_layers, readiness, strict=True):
+                        if not ready.done():
+                            ready.set_result((None, dict.fromkeys(indices)))
+                finished.set_result(succeeded)
+                if not succeeded:
+                    with suppress(Exception):
+                        self._wait_for_backward_transport()
+        finally:
+            for hook in hooks:
+                hook.remove()
+
+    def _capture_gradients(self, indices, ready, *unused):
+        gradients = {}
+        for index in indices:
+            grad = self.pairs[index][0].grad
+            gradients[index] = grad.detach() if grad is not None else None
+        # In no_sync(), the gradient is produced on the AccumulateGrad stream.
+        # FSDP's separate post-backward reduction stream is unused here.
+        event = torch.cuda.Event()
+        event.record(torch.cuda.current_stream(self.device))
+        ready.set_result((event, gradients))
+
+    @torch.no_grad()
+    def _reduce_during_backward(self, readiness, finished):
+        with torch.cuda.device(self.device):
+            self._buffered_reduce(dist.get_rank(), readiness=readiness)
+        success = torch.tensor(int(finished.result()), device="cpu")
+        dist.all_reduce(success, op=dist.ReduceOp.MIN, group=self._gradient_group)
+        if not success.item():
+            raise RuntimeError("discarded gradient transport because backward failed on a rank")
+
+    def _wait_for_backward_transport(self):
+        future, self._backward_transport = self._backward_transport, None
+        if future is not None:
+            future.result()
+
     @torch.no_grad()
     def clip_grad_norm_(self, max_norm):
         """Complete transport/reduction before global clipping and owner AdamW.
@@ -175,13 +300,17 @@ class SharedCPUAdamW(torch.optim.Optimizer):
         CUDA events protect staging reads. Ready/consumed barriers protect shared
         workspace reads/reuse. Neither staging nor workspace enters checkpoints.
         """
+        self._require_published_update()
         started = time.perf_counter()
-        self.last_reduce_metrics = dict(d2h_s=0.0, d2h_wait_s=0.0, staging_copy_s=0.0,
-                                        cpu_reduce_s=0.0, barrier_s=0.0)
+        streamed = self._backward_transport is not None
+        if not streamed:
+            self.last_reduce_metrics = self._reduce_metrics()
         rank = dist.get_rank()
         for (param, _, _), (present, _) in zip(self.pairs, self.grad_buffers, strict=True):
             present[rank] = param.grad is not None
-        if self.reduce_mode == "serial":
+        if streamed:
+            self._wait_for_backward_transport()
+        elif self.reduce_mode == "serial":
             for segments in self.chunks:
                 stamp = time.perf_counter()
                 self._copy_chunk_to_cpu(segments, rank)
@@ -243,9 +372,9 @@ class SharedCPUAdamW(torch.optim.Optimizer):
         self.last_reduce_metrics["clip_total_s"] = time.perf_counter() - started
         return self.grad_norm.clone()
 
-    def _transport_barrier(self):
+    def _transport_barrier(self, group=None):
         stamp = time.perf_counter()
-        dist.barrier()
+        dist.barrier(group=group)
         self.last_reduce_metrics["barrier_s"] += time.perf_counter() - stamp
 
     def _timed_reduce(self, segments, rank):
@@ -254,13 +383,15 @@ class SharedCPUAdamW(torch.optim.Optimizer):
             self._reduce_chunk(segments)
             self.last_reduce_metrics["cpu_reduce_s"] += time.perf_counter() - stamp
 
-    def _enqueue_chunk(self, segments, slot):
+    def _enqueue_chunk(self, segments, slot, *, event=None, gradients=None):
         """D2H only; gradients remain live and immutable until clip returns."""
         begin, done = self.copy_events[slot]
         with torch.cuda.stream(self.copy_stream):
+            if event is not None:
+                self.copy_stream.wait_event(event)
             begin.record(self.copy_stream)
             for index, offset, start, size in segments:
-                grad = self.pairs[index][0].grad
+                grad = self.pairs[index][0].grad if gradients is None else gradients[index]
                 destination = self.staging[slot][start:start + size]
                 if grad is None:
                     destination.zero_()
@@ -269,15 +400,34 @@ class SharedCPUAdamW(torch.optim.Optimizer):
                                       non_blocking=self.reduce_mode == "async")
             done.record(self.copy_stream)
 
-    def _buffered_reduce(self, rank):
-        # Backward may have been submitted on a non-default stream. Establish
-        # the dependency once, without modifying actor backward or synchronizing
-        # the entire device. References in param.grad keep GPU sources alive.
-        self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+    def _buffered_reduce(self, rank, *, readiness=None):
+        if readiness is None:
+            chunks = [(None, segments) for segments in self.chunks]
+            group = None
+            self.copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+        else:
+            chunks = self._backward_chunks
+            group = self._gradient_group
+
+        def enqueue(index, wait):
+            layer, segments = chunks[index]
+            if layer is None:
+                self._enqueue_chunk(segments, index % 2)
+            else:
+                ready = readiness[layer]
+                if not wait and not ready.done():
+                    return False
+                event, gradients = ready.result()
+                name = self._backward_layers[layer][0]
+                with torch.cuda.nvtx.range(f"openmopd::io::d2h::actor_gradients::{name}"):
+                    self._enqueue_chunk(segments, index % 2, event=event, gradients=gradients)
+            return True
+
         try:
-            if self.chunks:
-                self._enqueue_chunk(self.chunks[0], 0)
-            for index, segments in enumerate(self.chunks):
+            queued = False
+            for index, (_, segments) in enumerate(chunks):
+                if not queued:
+                    enqueue(index, wait=True)
                 slot = index % 2
                 begin, done = self.copy_events[slot]
                 stamp = time.perf_counter()
@@ -289,13 +439,15 @@ class SharedCPUAdamW(torch.optim.Optimizer):
                 stamp = time.perf_counter()
                 self.workspace[rank, :used].copy_(self.staging[slot][:used])
                 self.last_reduce_metrics["staging_copy_s"] += time.perf_counter() - stamp
-                self._transport_barrier()  # All ranks have published this chunk.
                 # Previous iteration's consumed barrier freed the other slot.
-                # Async mode overlaps this transfer with owner CPU reduction.
-                if index + 1 < len(self.chunks):
-                    self._enqueue_chunk(self.chunks[index + 1], 1 - slot)
+                # Don't block the current reduction on a layer still in backward.
+                if readiness is not None:
+                    queued = index + 1 < len(chunks) and enqueue(index + 1, wait=False)
+                self._transport_barrier(group)  # All ranks have published this chunk.
+                if readiness is None:
+                    queued = index + 1 < len(chunks) and enqueue(index + 1, wait=False)
                 self._timed_reduce(segments, rank)
-                self._transport_barrier()  # Owner has finished reading this workspace.
+                self._transport_barrier(group)  # Owner has finished reading this workspace.
         finally:
             # Also drain on local exceptions: never allow pending writes into
             # staging after unwinding, zero_grad, or a subsequent optimizer call.
@@ -324,36 +476,139 @@ class SharedCPUAdamW(torch.optim.Optimizer):
     def step(self, closure=None):
         if closure is not None:
             raise ValueError("SharedCPUAdamW does not support closures")
+        self._require_published_update()
         if not self._prepared:
             self.clip_grad_norm_(float("inf"))
         if not torch.isfinite(self.grad_norm):
             self.zero_grad()
             return
-        if dist.get_rank() == self.owner_rank:
-            for source, target in zip(self.param_groups, self.cpu_optimizer.param_groups, strict=True):
-                target.update(self._options(source))
-            self.cpu_optimizer.step()
-            for _, master, host in self.pairs:
-                host.copy_(master)
-                master.grad = None
-        dist.barrier()  # Completed shared weights are visible before each rank's H2D.
-        for param, _, host in self.pairs:
-            param.copy_(host)
-        self.publisher.publish((param for param, _, _ in self.pairs), broadcast_parameters=False)
+        self.update_pending = True
+        if self._owns_update:
+            # The scheduler advances after step(); the deferred update must use
+            # the options that accompanied these gradients.
+            self._update_options = [
+                {key: value.detach().clone() if torch.is_tensor(value) else value
+                 for key, value in self._options(group).items()}
+                for group in self.param_groups
+            ]
         self._prepared = False
+        if not self.async_update:
+            self.publish()
+
+    def _require_published_update(self):
+        if self._update_error is not None:
+            raise RuntimeError("shared CPU optimizer state is unusable") from self._update_error
+        if self.update_pending:
+            raise RuntimeError("publish the pending shared CPU update before reusing gradients or state")
+
+    @property
+    def version(self):
+        return self.publisher.version
+
+    def start(self):
+        """Start the sealed update on the owner, without entering collectives."""
+        if self._update_options is None or self._update_error is not None:
+            return
+        options, self._update_options = self._update_options, None
+        try:
+            if self.async_update:
+                self._update_future = self._update_executor.submit(self._apply_cpu_update, options)
+            else:
+                self._apply_cpu_update(options)
+        except Exception as error:
+            self._update_error = error
+
+    @torch.no_grad()
+    def _apply_cpu_update(self, options):
+        def nvtx(name):
+            return torch.cuda.nvtx.range(name) if self.pairs and self.pairs[0][0].is_cuda else nullcontext()
+
+        for target, saved in zip(self.cpu_optimizer.param_groups, options, strict=True):
+            target.update(saved)
+        start = time.perf_counter()
+        with nvtx("openmopd::cpu::optimizer_update"):
+            with nvtx("openmopd::cpu::adamw"):
+                self.cpu_optimizer.step()
+            cast_start = time.perf_counter()
+            with nvtx("openmopd::cpu::weight_cast"):
+                for _, master, host in self.pairs:
+                    host.copy_(master)
+                    master.grad = None
+        end = time.perf_counter()
+        self.last_update_metrics = dict(cpu_optimizer_s=end - start, cpu_adamw_s=cast_start - start,
+                                        cpu_weight_cast_s=end - cast_start)
+
+    def wait(self):
+        """Drain owner CPU work. The owner reports any failure at publish()."""
+        self.start()
+        if self._update_future is not None:
+            try:
+                self._update_future.result()
+            except Exception as error:
+                self._update_error = error
+
+    @torch.no_grad()
+    def publish(self):
+        """All ranks call on their main worker threads, after rollout/scoring."""
+        pending = int(self.update_pending)
+        wait_start = time.perf_counter()
+        self.wait()
+        device = self.pairs[0][0].device if self.pairs else self.grad_norm.device
+        status = torch.tensor([self.version, -self.version, pending, -pending, int(self._update_error is not None)],
+                              device=device, dtype=torch.int64)
+        dist.all_reduce(status, op=dist.ReduceOp.MAX)
+        version, neg_version, pending, neg_pending, failed = status.tolist()
+        if failed or version != -neg_version or pending != -neg_pending:
+            error = RuntimeError("shared CPU AdamW failed" if failed else "shared CPU update or policy version mismatch")
+            if self._update_error is not None:
+                raise error from self._update_error
+            self._update_error = error
+            raise error
+        if pending:
+            wait_end = time.perf_counter()
+            if self.async_update and device.type == "cuda":
+                # vLLM weight aliases and scoring can read on other streams.
+                torch.cuda.synchronize(device)
+            with torch.cuda.nvtx.range("openmopd::io::h2d::student_publish") if device.type == "cuda" else nullcontext():
+                for param, _, host in self.pairs:
+                    param.copy_(host)
+            self.publisher.publish((param for param, _, _ in self.pairs), broadcast_parameters=False)
+            self.update_pending = False
+            self._update_future = None
+            self.last_update_metrics["publish_wait_s"] = wait_end - wait_start
+            self.last_update_metrics["publish_copy_s"] = time.perf_counter() - wait_end
+        return self.version
+
+    def flush(self):
+        return self.publish()
+
+    def abort(self):
+        """Locally drain work already running and invalidate this training state."""
+        self._update_options = None
+        self.wait()
+        if self._update_executor is not None:
+            self._update_executor.shutdown(wait=True)
+        self._update_future = None
+        self.update_pending = False
+        if self._update_error is None:
+            self._update_error = RuntimeError("shared CPU optimizer was aborted")
 
     def zero_grad(self, set_to_none=True):
+        self._wait_for_backward_transport()
         super().zero_grad(set_to_none=set_to_none)
-        for _, master, _ in self.pairs:
-            master.grad = None
+        if not self.update_pending:
+            for _, master, _ in self.pairs:
+                master.grad = None
         self._prepared = False
 
     def state_dict(self):
+        self._require_published_update()
         state = super().state_dict()
         state["published_version"] = self.publisher.version
         return state
 
     def load_state_dict(self, state_dict):
+        self._require_published_update()
         # Never let Optimizer.load_state_dict replace named mappings or cast FP32
         # moments to BF16. Restore into existing shared views in-place.
         for group, saved in zip(self.param_groups, state_dict["param_groups"], strict=True):

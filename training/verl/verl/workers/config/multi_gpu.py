@@ -21,6 +21,9 @@ def validate_multi_gpu(get):
     enabled = get(multi + "enable", False)
     if type(enabled) is not bool:
         raise ValueError("multi_gpu.enable must be true or false")
+    optimizer_async = get(multi + "optimizer_async", False)
+    if type(optimizer_async) is not bool or (optimizer_async and not enabled):
+        raise ValueError("multi_gpu.optimizer_async must be boolean and requires multi_gpu.enable=true")
     if not enabled:
         return
     def require(condition, message):
@@ -91,6 +94,19 @@ def validate_multi_gpu(get):
     for key in ("data.train_batch_size", "actor_rollout_ref.actor.ppo_mini_batch_size"):
         batch = get(key, count)
         require(type(batch) is int and batch > 0 and batch % count == 0, key + " must be divisible by GPU count")
+    if optimizer_async:
+        require(state_mode == "shared", "optimizer_async requires shared CPU state")
+        require(get(multi + "verify_policy_version", True) is True, "optimizer_async requires version verification")
+        top_k = get(prefix + "log_prob_top_k", 0)
+        require(get(prefix + "reward_mode", None) == "mt_opd" and get("reward_model.enable", False) is True
+                and get(prefix + "top_k_strategy", "only_stu") == "only_stu"
+                and get("algorithm.adv_estimator", None) == "token_reward_direct"
+                and type(top_k) is int and top_k > 0,
+                "optimizer_async requires MT-OPD with rewards, only_stu top-k and token_reward_direct")
+        require(get("actor_rollout_ref.actor.ppo_epochs", 1) == 1
+                and get("actor_rollout_ref.actor.ppo_mini_batch_size", count) == get("data.train_batch_size", count),
+                "optimizer_async requires one optimizer mini-batch and PPO epoch per rollout batch")
+        require(not get(prefix + "skip_rollout", False), "optimizer_async requires live rollout")
 
 
 def validate_replicated_weight_sharing(config, world_size):

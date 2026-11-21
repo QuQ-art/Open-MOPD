@@ -1030,6 +1030,8 @@ class DataParallelPPOActor(BasePPOActor):
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def update_policy(self, data: DataProto):
+        if getattr(self.actor_optimizer, "update_pending", False):
+            raise RuntimeError("publish the shared CPU update before starting learner backward")
         # make sure we are in training mode
         self.actor_module.train()
 
@@ -1110,9 +1112,11 @@ class DataParallelPPOActor(BasePPOActor):
         mini_batch_size = len(data) if token_batch else self.config.ppo_mini_batch_size
         micro_batch_size = len(data) if token_batch else self.config.ppo_micro_batch_size_per_gpu
         mini_batches = data.split(mini_batch_size)
-        if pipeline and (len(mini_batches) != 1 or self.config.ppo_epochs != 1):
+        if (pipeline or getattr(self.actor_optimizer, "async_update", False)) and (
+            len(mini_batches) != 1 or self.config.ppo_epochs != 1
+        ):
             raise ValueError("CPU OPD pipeline requires exactly one optimizer step per batch")
-        if pipeline and self.actor_optimizer.gradient_offload and (
+        if pipeline and getattr(self.actor_optimizer, "gradient_offload", False) and (
             self.config.use_dynamic_bsz or micro_batch_size < len(data)
         ):
             raise ValueError("early gradient offload requires one fixed training micro-batch per step")
@@ -1169,7 +1173,7 @@ class DataParallelPPOActor(BasePPOActor):
                 )
 
                 with sync_ctx:
-                    for micro_batch in micro_batches:
+                    for micro_index, micro_batch in enumerate(micro_batches):
                         micro_batch = micro_batch.to(get_device_id())
                         micro_batch_metrics = {}
                         model_inputs = {**micro_batch.batch, **micro_batch.non_tensor_batch}
@@ -1373,7 +1377,9 @@ class DataParallelPPOActor(BasePPOActor):
                                 loss = policy_loss * loss_scale_factor
                             else:
                                 loss = policy_loss * loss_scale_factor
-                        with _actor_update_nvtx("backward"):
+                        final_backward = cpu_reduce and micro_index == len(micro_batches) - 1
+                        transport = self.actor_optimizer.final_backward() if final_backward else nullcontext()
+                        with _actor_update_nvtx("backward"), transport:
                             loss.backward()
 
                         micro_batch_metrics["actor/pg_loss"] = pg_loss.detach().item() * loss_scale_factor

@@ -340,6 +340,163 @@ def gpu_worker():
         dist.destroy_process_group()
 
 
+def gradient_overlap_worker():
+    import datetime
+    import threading
+    from unittest.mock import patch
+
+    import torch
+    import torch.distributed as dist
+    from torch import nn
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    from verl import DataProto
+    from verl.workers.actor.dp_actor import DataParallelPPOActor
+    from verl.workers.config.actor import FSDPActorConfig
+    from verl.workers.multi_gpu import MultiGPUGradientSync, MultiGPUWeightPublisher
+    from verl.workers.multi_gpu.shared_adam import SharedCPUAdamW
+
+    device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+    torch.cuda.set_device(device)
+    torch.set_num_threads(1)
+    dist.init_process_group("cpu:gloo,cuda:nccl", timeout=datetime.timedelta(seconds=60))
+    rank = dist.get_rank()
+    try:
+        def wrap(module):
+            return FSDP(module.to(device=device, dtype=torch.bfloat16), device_id=device, use_orig_params=True,
+                        sharding_strategy=MultiGPUGradientSync.sharding_strategy(), sync_module_states=True)
+
+        class Student(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.first = wrap(nn.Linear(3, 8))
+                self.optional = wrap(nn.Linear(8, 8))
+                self.last = wrap(nn.Linear(8, 2))
+
+            def forward(self, x, use_optional):
+                hidden = self.first(x).tanh()
+                if use_optional:
+                    hidden = hidden + self.optional(hidden)
+                return self.last(hidden)
+
+        torch.manual_seed(2718)
+        actor = wrap(Student())
+        optimizer = SharedCPUAdamW(torch.optim.AdamW(actor.parameters(), lr=0.02), 1, MultiGPUWeightPublisher(1),
+                                   chunk_bytes=28, reduce_mode="async", fsdp_model=actor)
+        params = list(actor.parameters())
+        masters = [nn.Parameter(p.detach().float().cpu()) for p in params]
+        reference = torch.optim.AdamW(masters, lr=0.02, foreach=False)
+        last_indices = optimizer._backward_layers[0][2]
+        assert optimizer._backward_layers[0][1] is actor.module.last
+        assert sum(buffer.nbytes for buffer in optimizer.staging) == 56
+        base = torch.tensor([[0.25, 0.75, -0.5]], device=device, dtype=torch.bfloat16)
+        first, second = base + 0.125 * rank, base * (rank + 1) - 1.25
+
+        for step in (1, 2):
+            with actor.no_sync():
+                actor(first, use_optional=True).float().square().mean().backward()
+                actor(second, use_optional=False).float().square().mean().backward()
+            expected = [p.grad.clone() for p in params]
+            optimizer.zero_grad()
+
+            copied = threading.Event()
+            enqueue = optimizer._enqueue_chunk
+            capture = optimizer._capture_gradients
+
+            def observe_copy(segments, slot, **kwargs):
+                enqueue(segments, slot, **kwargs)
+                if not copied.is_set():
+                    optimizer.copy_events[slot][1].synchronize()
+                    copied.set()
+
+            def observe_ready(indices, ready, *args):
+                capture(indices, ready, *args)
+                if indices == last_indices:
+                    # The first D2H must complete even while this autograd hook
+                    # is still on the stack, before backward can return.
+                    assert copied.wait(timeout=20), "D2H did not run during the final backward"
+
+            with patch.object(optimizer, "_enqueue_chunk", new=observe_copy), \
+                    patch.object(optimizer, "_capture_gradients", new=observe_ready):
+                with actor.no_sync():
+                    actor(first, use_optional=True).float().square().mean().backward()
+                    assert not copied.is_set()
+                    loss = actor(second, use_optional=False).float().square().mean()
+                    with optimizer.final_backward():
+                        loss.backward()
+                assert copied.is_set()
+                for parameter, grad in zip(params, expected, strict=True):
+                    torch.testing.assert_close(parameter.grad, grad, atol=0, rtol=0)
+                for master, grad in zip(masters, expected, strict=True):
+                    mean = grad.float()
+                    dist.all_reduce(mean)
+                    master.grad = mean.cpu() / dist.get_world_size()
+                norm = optimizer.clip_grad_norm_(0.15)
+            reference_norm = torch.linalg.vector_norm(torch.cat([p.grad.reshape(-1) for p in masters]).double())
+            torch.nn.utils.clip_grads_with_norm_(masters, 0.15, reference_norm)
+            torch.testing.assert_close(norm, reference_norm.float(), atol=0, rtol=0)
+            assert optimizer.last_reduce_metrics["backward_ready_layers"] == 2
+            for (_, reduced), master in zip(optimizer.grad_buffers, masters, strict=True):
+                torch.testing.assert_close(reduced, master.grad, atol=0, rtol=0)
+            optimizer.step()
+            reference.step()
+            for parameter, master in zip(params, masters, strict=True):
+                torch.testing.assert_close(parameter.cpu(), master.to(parameter.dtype), atol=0, rtol=0)
+                for key in ("step", "exp_avg", "exp_avg_sq"):
+                    torch.testing.assert_close(optimizer.state[parameter][key], reference.state[master][key],
+                                               atol=0, rtol=0)
+            assert optimizer.publisher.version == step
+            optimizer.zero_grad()
+
+        try:
+            with actor.no_sync():
+                loss = actor(first, use_optional=False).float().square().mean()
+                with optimizer.final_backward():
+                    loss.backward()
+                    if rank == 0:
+                        raise RuntimeError("injected backward failure")
+            optimizer.clip_grad_norm_(0.15)
+        except RuntimeError as exc:
+            assert str(exc) == ("injected backward failure" if rank == 0
+                                else "discarded gradient transport because backward failed on a rank")
+        else:
+            raise AssertionError("failed backward left usable reduced gradients")
+        optimizer.zero_grad()
+        assert optimizer.publisher.version == 2
+
+        microbatch_count = 0
+
+        class ToyActor(DataParallelPPOActor):
+            def _forward_micro_batch(self, inputs, temperature, calculate_entropy=False):
+                nonlocal microbatch_count
+                microbatch_count += 1
+                logits = self.actor_module(inputs["input_ids"], use_optional=microbatch_count == 1)
+                log_probs = logits.float().log_softmax(dim=-1).gather(1, inputs["responses"])
+                return None, log_probs, None, None
+
+        config = FSDPActorConfig(ppo_mini_batch_size=2, ppo_micro_batch_size_per_gpu=1,
+                                 use_torch_compile=False, use_kl_loss=False, grad_clip=0.15)
+        learner = ToyActor(config, actor, optimizer, global_token_mean=True)
+        batch = DataProto.from_dict(
+            tensors=dict(input_ids=torch.cat((first, second)), responses=torch.tensor([[0], [1]], device=device),
+                         response_mask=torch.ones((2, 1), device=device, dtype=torch.long),
+                         attention_mask=torch.ones((2, 3), device=device, dtype=torch.long),
+                         position_ids=torch.arange(3, device=device).expand(2, -1),
+                         old_log_probs=torch.zeros((2, 1), device=device),
+                         advantages=torch.ones((2, 1), device=device)),
+            meta_info={"temperature": 1.0},
+        )
+        with patch.object(optimizer, "final_backward", wraps=optimizer.final_backward) as arm:
+            learner.update_policy(batch)
+        arm.assert_called_once()
+        assert microbatch_count == 2 and optimizer.last_reduce_metrics["backward_ready_layers"] == 2
+        assert optimizer.publisher.version == 3
+        if rank == 0:
+            print("GPU_GRAD_D2H_OVERLAP_PASS", flush=True)
+    finally:
+        dist.destroy_process_group()
+
+
 def rollout_worker():
     """Exercise real worker weight publication and vLLM generation on four ranks."""
     import datetime
@@ -378,8 +535,9 @@ def rollout_worker():
         actor = FSDP(student, device_id=device, use_orig_params=True,
                      sharding_strategy=MultiGPUGradientSync.sharding_strategy(), sync_module_states=True)
         store.finish_initialization()
+        optimizer_async = '--optimizer-async' in sys.argv
         optimizer = SharedCPUAdamW(torch.optim.AdamW(actor.parameters(), lr=0.05), 1,
-                                   MultiGPUWeightPublisher(1))
+                                   MultiGPUWeightPublisher(1), async_update=optimizer_async)
         config = RolloutConfig(
             name='vllm', dtype='bfloat16', prompt_length=3, response_length=2, max_model_len=16,
             tensor_model_parallel_size=1, data_parallel_size=1, pipeline_model_parallel_size=1,
@@ -396,12 +554,16 @@ def rollout_worker():
         worker = SimpleNamespace(
             config=SimpleNamespace(rollout=config), rollout=rollout,
             actor_module_fsdp=actor, actor_optimizer=optimizer, _is_actor=True, _is_rollout=True,
-            _multi_gpu=True, _share_rollout_weights=False, _is_offload_param=False,
+            _multi_gpu=True, _multi_gpu_async_adam=optimizer_async,
+            _share_rollout_weights=False, _is_offload_param=False,
             base_sync_done=True, _rollout_weight_sync_count=0,
             generation_config=model_config.generation_config, gen_random_states=torch.cuda.get_rng_state(),
         )
         for name in ('_uses_cpu_adam', '_synchronous_cpu_adam', '_assert_published_policy', 'rollout_mode', 'trainer_mode'):
             setattr(worker, name, MethodType(getattr(ActorRolloutRefWorker, name), worker))
+        worker.flush_pipeline = MethodType(inspect.unwrap(ActorRolloutRefWorker.flush_pipeline), worker)
+        if optimizer_async:
+            rollout.pipeline_start_optimizer = optimizer.start
         generate = inspect.unwrap(ActorRolloutRefWorker.generate_sequences)
         prompt = torch.tensor([[4, 5, 6]], device=device)
         fixed_prompts = None
@@ -429,12 +591,14 @@ def rollout_worker():
             fixed_prompts = args[0][rank]
             prompt = fixed_prompts.batch['input_ids'].to(device)
 
-        def run_rollout():
+        def run_rollout(validate=False):
             import copy
             prompts = copy.deepcopy(fixed_prompts) if fixed_prompts is not None else DataProto.from_dict(tensors={
                 'input_ids': prompt.clone(), 'attention_mask': torch.ones_like(prompt),
                 'position_ids': torch.arange(3, device=device).unsqueeze(0),
             })
+            if validate:
+                prompts.meta_info.update(validate=True, do_sample=False)
             result = generate(worker, prompts)
             # Trainer retains original prompt metadata when unioning generated trajectories.
             if fixed_prompts is not None:
@@ -457,9 +621,17 @@ def rollout_worker():
                                       actor_optimizer=optimizer)
             norm = DataParallelPPOActor._optimizer_step(learner)
             assert torch.isfinite(norm)
-            assert all(state['step'].item() == 1 for state in optimizer.state.values())
-        after = run_rollout()
+            expected_step = int(not optimizer_async)
+            assert all(state['step'].item() == expected_step for state in optimizer.state.values())
+        if optimizer_async:
+            old_rollout = run_rollout()
+            assert old_rollout.meta_info['rollout_policy_version'] == 0
+            torch.testing.assert_close(old_rollout.batch['responses'], before.batch['responses'], rtol=0, atol=0)
+            for name, value in rollout._get_model().named_parameters():
+                torch.testing.assert_close(value, old_weights[name], rtol=0, atol=0)
+        after = run_rollout(validate=optimizer_async)
         assert after.meta_info['rollout_policy_version'] == optimizer.publisher.version == 1
+        assert all(state['step'].item() == 1 for state in optimizer.state.values())
         new_weights = dict(rollout._get_model().named_parameters())
         assert any(not torch.equal(old, new_weights[name]) for name, old in old_weights.items())
         # Check every runtime weight, including fused QKV and gate/up projections.
@@ -493,6 +665,7 @@ def rollout_worker():
                                        after.meta_info['rollout_policy_version']],
                 'real_vllm': True, 'all_runtime_weights_match_student': True,
                 'next_tokens_match_updated_hf': True, 'adam_step': 1,
+                'validation_flushed_pending_adam': optimizer_async,
                 'before_tokens': before.batch['responses'].tolist(),
                 'after_tokens': after.batch['responses'].tolist(),
             }), flush=True)
@@ -519,6 +692,146 @@ def create_rollout_fixture(path):
     tokenizer.save_pretrained(path)
 
 
+def async_optimizer_worker():
+    import datetime
+    import threading
+    from unittest.mock import patch
+
+    import torch
+    import torch.distributed as dist
+    from torch import nn
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+    from verl.workers.multi_gpu import MultiGPUGradientSync, MultiGPUWeightPublisher
+    from verl.workers.multi_gpu.shared_adam import SharedCPUAdamW
+
+    device = torch.device('cuda', int(os.environ['LOCAL_RANK']))
+    torch.cuda.set_device(device)
+    torch.set_num_threads(1)
+    dist.init_process_group('cpu:gloo,cuda:nccl', timeout=datetime.timedelta(seconds=60))
+    rank, owner = dist.get_rank(), 1
+    original_namespace = os.environ[ENV_NAME]
+
+    def run_updates(async_update):
+        torch.manual_seed(151)
+        student = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 4))
+        actor = FSDP(student.to(device=device, dtype=torch.bfloat16), device_id=device, use_orig_params=True,
+                     sharding_strategy=MultiGPUGradientSync.sharding_strategy(), sync_module_states=True)
+        params = list(actor.parameters())
+        optimizer = SharedCPUAdamW(torch.optim.AdamW(params, lr=0.02), owner, MultiGPUWeightPublisher(owner),
+                                   chunk_bytes=128, fsdp_model=actor, async_update=async_update)
+        inputs = (torch.arange(8, device=device, dtype=torch.bfloat16) - rank) / 8
+        updates, calls = [], []
+        for version in range(1, 4):
+            before = [param.detach().clone() for param in params]
+            with torch.no_grad():
+                old_scores = actor(inputs).clone()
+            with actor.no_sync():
+                actor(inputs).float().square().mean().backward()
+                loss = actor(inputs * version).float().square().mean()
+                with optimizer.final_backward():
+                    loss.backward()
+            norm = optimizer.clip_grad_norm_(0.2)
+            gradients = [param.grad.clone() for param in params]
+            reduced = [grad.clone() for _, grad in optimizer.grad_buffers]
+            entered, release = threading.Event(), threading.Event()
+            native_step = optimizer.cpu_optimizer.step
+
+            def observe_step():
+                assert rank == owner
+                assert (threading.current_thread() is not threading.main_thread()) == async_update
+                calls.append(version)
+                if async_update and version < 3:
+                    entered.set()
+                    assert release.wait(15), 'owner did not overlap the old-policy score'
+                native_step()
+
+            with patch.object(optimizer.cpu_optimizer, 'step', new=observe_step):
+                optimizer.step()
+                optimizer.zero_grad()
+                optimizer.param_groups[0]['lr'] *= 0.5
+                if async_update:
+                    assert optimizer.version == version - 1 and optimizer.update_pending
+                    with unittest.TestCase().assertRaisesRegex(RuntimeError, 'publish the pending'):
+                        optimizer.state_dict()
+                    if version < 3:
+                        optimizer.start()
+                        optimizer.start()  # Repeated rollout calls cannot enqueue a second update.
+                        if rank == owner:
+                            assert entered.wait(15)
+                        try:
+                            with torch.no_grad():
+                                torch.testing.assert_close(actor(inputs), old_scores, rtol=0, atol=0)
+                        finally:
+                            release.set()
+                        optimizer.wait()
+                        dist.barrier()
+                        assert all(state['step'].item() == version for state in optimizer.state.values())
+                        for param, old in zip(params, before, strict=True):
+                            torch.testing.assert_close(param, old, rtol=0, atol=0)
+                    # The final update is sealed but never started by rollout.
+                    assert optimizer.flush() == version
+            assert optimizer.version == version and not optimizer.update_pending
+            assert optimizer.state_dict()['published_version'] == version
+            assert all(state['step'].item() == version for state in optimizer.state.values())
+            for param in params:
+                replicas = [torch.empty_like(param) for _ in range(dist.get_world_size())]
+                dist.all_gather(replicas, param.detach())
+                for replica in replicas:
+                    torch.testing.assert_close(replica, param, rtol=0, atol=0)
+            updates.append([norm, *gradients, *reduced, *(p.detach().clone() for p in params),
+                            *(tensor.clone() for state in optimizer.state.values() for tensor in state.values())])
+        assert calls == ([1, 2, 3] if rank == owner else [])
+
+        if async_update:
+            # Skip a nonfinite update collectively, then inject a partial owner failure.
+            for param in params:
+                param.grad = torch.full_like(param, float('nan'))
+            optimizer.step()
+            assert optimizer.flush() == 3
+            for param in params:
+                param.grad = torch.ones_like(param)
+            optimizer.step()
+            native_step = optimizer.cpu_optimizer.step
+
+            def fail_after_updating_cpu():
+                native_step()
+                raise RuntimeError('injected AdamW failure')
+
+            before = [param.detach().clone() for param in params]
+            with patch.object(optimizer.cpu_optimizer, 'step', new=fail_after_updating_cpu):
+                optimizer.start()
+                with unittest.TestCase().assertRaisesRegex(RuntimeError, 'shared CPU AdamW failed'):
+                    optimizer.flush()
+            assert optimizer.version == 3
+            for param, old in zip(params, before, strict=True):
+                torch.testing.assert_close(param, old, rtol=0, atol=0)
+            optimizer.abort()
+            with unittest.TestCase().assertRaisesRegex(RuntimeError, 'optimizer state is unusable'):
+                optimizer.state_dict()
+        return updates
+
+    second_store = None
+    try:
+        synchronous = run_updates(async_update=False)
+        second_store = CPUStateStore.create() if rank == 0 else None
+        namespace = [second_store.namespace if second_store is not None else None]
+        dist.broadcast_object_list(namespace, src=0)
+        os.environ[ENV_NAME] = namespace[0]
+        asynchronous = run_updates(async_update=True)
+        for sync_step, async_step in zip(synchronous, asynchronous, strict=True):
+            for before, after in zip(sync_step, async_step, strict=True):
+                torch.testing.assert_close(before, after, rtol=0, atol=0)
+        dist.barrier()
+        if rank == 0:
+            print('ASYNC_OPTIMIZER_PASS ranks=4 owner=1 steps=3 bitwise_equal=true', flush=True)
+    finally:
+        os.environ[ENV_NAME] = original_namespace
+        if second_store is not None:
+            second_store.unlink()
+        dist.destroy_process_group()
+
+
 def gpu_test():
     import signal
     owner = CPUStateStore.create()
@@ -530,8 +843,14 @@ def gpu_test():
             env['OPENMOPD_TEST_MODEL'] = fixture.name
             env['VLLM_ENABLE_V1_MULTIPROCESSING'] = '0'
         worker_flag = '--rollout-worker' if fixture is not None else '--gpu-worker'
+        if '--grad-overlap' in sys.argv:
+            worker_flag = '--grad-overlap-worker'
+        if '--optimizer-async' in sys.argv and fixture is None:
+            worker_flag = '--optimizer-async-worker'
+        extra_flags = [flag for flag in ('--mopd', '--optimizer-async') if flag in sys.argv]
         process = subprocess.Popen([sys.executable, '-m', 'torch.distributed.run', '--standalone',
-                                    '--nproc_per_node=4', __file__, worker_flag] + (['--mopd'] if '--mopd' in sys.argv else []), env=env, start_new_session=True)
+                                    '--nproc_per_node=4', __file__, worker_flag, *extra_flags], env=env,
+                                   start_new_session=True)
         try:
             result = process.wait(timeout=600 if fixture is not None else 180)
         except subprocess.TimeoutExpired:
@@ -550,6 +869,10 @@ if __name__ == '__main__':
         ray_test()
     elif '--gpu-worker' in sys.argv:
         gpu_worker()
+    elif '--grad-overlap-worker' in sys.argv:
+        gradient_overlap_worker()
+    elif '--optimizer-async-worker' in sys.argv:
+        async_optimizer_worker()
     elif '--rollout-worker' in sys.argv:
         rollout_worker()
     elif '--gpu' in sys.argv:
